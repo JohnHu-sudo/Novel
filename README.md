@@ -2,7 +2,7 @@
 
 Novel is a Python CLI for long-form web novel workflows.
 
-It turns `idea -> setting -> outline -> story units -> chapters -> write` into a local, file-based pipeline, with stable extension points for LLM, RAG, and fallback execution.
+It turns `idea -> setting -> outline -> story units -> chapters -> write -> txt export` into a local, file-based pipeline, with stable extension points for LLM, RAG, and fallback execution.
 
 ## Status
 
@@ -21,6 +21,7 @@ The current release focuses on getting from an idea to a writable project struct
 - generate basic setting files and volume-level outlines from a single idea
 - generate `stories`, `chapters`, chapter briefs, and scenes
 - write chapters and sync runtime data into `.novel/state.json`
+- polish markdown chapters into plain-text `.txt` output under `chapters_txt/`
 - provide `config check`, `validate`, `review`, and `rag` maintenance commands
 - fall back to a simpler but usable pipeline when LLM / embedding / rerank backends are not fully configured
 
@@ -112,7 +113,7 @@ Option B: start from a single idea
 ### 4. Generate stories and chapters
 
 ```powershell
-novel plan stories 1 --overwrite
+novel plan stories 1 --overwrite --allow-fallback
 novel plan chapters 1 --overwrite
 novel plan backfill 1 --overwrite
 novel validate outline
@@ -127,6 +128,8 @@ novel write 1
 novel write 2
 ```
 
+If you try to write a chapter that has not been planned yet, the CLI now reports that directly and tells you to continue with `novel plan stories ...` and `novel plan chapters ...` first.
+
 When writing chapters, stdout includes fields such as:
 
 - `llm_used`
@@ -134,13 +137,32 @@ When writing chapters, stdout includes fields such as:
 - `completion_passed`
 - `fallback_used`
 
+### 6. Export polished TXT files
+
+```powershell
+novel polish-txt .
+```
+
+This command:
+
+- reads markdown chapters from `chapters/`
+- removes markdown markers
+- optionally runs one light LLM polishing pass for typo / wording cleanup
+- writes plain-text output to `chapters_txt/`
+
+You can pass either the project root or the `chapters` directory itself:
+
+```powershell
+novel polish-txt .
+novel polish-txt .\chapters
+```
+
 ## One-Command Script
 
 The repository includes a PowerShell helper script:
 
 ```powershell
-.\scripts
-un_from_idea.ps1 -Idea "A low-born traveler reshapes a chaotic world through organization instead of pure power." -ProjectName demo_book -ChapterCount 10
+.\scripts\run_from_idea.ps1 -Idea "A low-born traveler reshapes a chaotic world through organization instead of pure power." -ProjectName demo_book -ChapterCount 10
 ```
 
 It runs:
@@ -153,6 +175,7 @@ It runs:
 6. `novel plan backfill 1`
 7. `novel rag rebuild all`
 8. `novel write 1..N`
+9. optional: `novel polish-txt .`
 
 ## Common Commands
 
@@ -169,6 +192,7 @@ novel plan backfill 1 [--overwrite]
 novel rag rebuild all
 novel rag stats
 novel write 1-10
+novel polish-txt .
 novel review 1-10
 novel query "Which characters currently oppose the protagonist?"
 novel resume
@@ -182,6 +206,7 @@ my_book/
 |-- setting/
 |-- outline/
 |-- chapters/
+|-- chapters_txt/
 |-- .novel/
 |   |-- state.json
 |   |-- index.db
@@ -195,6 +220,7 @@ my_book/
 - `dashboard` is reserved but not implemented yet
 - fallback paths are usable, but successful LLM paths still need more depth
 - embedding and rerank are optional and degrade to lexical-only mode when absent
+- `polish-txt` is intentionally conservative: it aims to fix wording and output plain text, not rewrite plot content
 - the current workflow is best for generating and validating the first 5-10 chapters before scaling up
 
 ## Docs

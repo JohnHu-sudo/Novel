@@ -4,6 +4,8 @@ import os
 import tempfile
 import unittest
 import io
+from contextlib import redirect_stderr
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -113,20 +115,122 @@ class PlanTests(CwdMixin, unittest.TestCase):
         self.assertNotIn('赵执事', merged)
         self.assertNotIn('周墨算盘', merged)
 
+    def test_polish_txt_exports_plain_text_into_chapters_txt(self):
+        paths = self._init_project('polish-txt-book')
+        chapter = paths.chapters / '第001章.md'
+        chapter.write_text('# 第001章 废人\n\n> "我偏要活下去。"\n\n- 他拖着伤腿往前走。\n', encoding='utf-8')
+        cfg = default_config()
+        cfg['llm']['base_url'] = 'https://example.com/v1'
+        cfg['llm']['model'] = 'demo-model'
+        save_config(paths.config_file, cfg)
+
+        with patch.object(cli, 'generate_text', return_value='第001章 废人\n\n“我偏要活下去。”\n\n他拖着伤腿往前走。\n'):
+            rc = cli._handle_polish_txt(argparse.Namespace(path=str(paths.root)))
+
+        self.assertEqual(rc, 0)
+        out_file = paths.root / 'chapters_txt' / '第001章.txt'
+        self.assertTrue(out_file.exists())
+        text = out_file.read_text(encoding='utf-8')
+        self.assertIn('我偏要活下去', text)
+        self.assertNotIn('# ', text)
+        self.assertNotIn('> ', text)
+
+    def test_polish_txt_accepts_chapters_directory_input(self):
+        paths = self._init_project('polish-txt-chapters-dir')
+        chapter = paths.chapters / '第002章.md'
+        chapter.write_text('# 第002章 余波\n\n- 风更冷了。\n', encoding='utf-8')
+
+        rc = cli._handle_polish_txt(argparse.Namespace(path=str(paths.chapters)))
+
+        self.assertEqual(rc, 0)
+        out_file = paths.root / 'chapters_txt' / '第002章.txt'
+        self.assertTrue(out_file.exists())
+        text = out_file.read_text(encoding='utf-8')
+        self.assertIn('第002章 余波', text)
+        self.assertIn('风更冷了。', text)
+
+    def test_write_reports_missing_planning_when_no_chapter_plan_exists(self):
+        paths = self._init_project('write-needs-planning')
+        out = io.StringIO()
+        err = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = cli._handle_write(
+                argparse.Namespace(range='1', fast=False, minimal=False, dry_run=False, no_rag=False)
+            )
+        merged = out.getvalue() + err.getvalue()
+        self.assertEqual(rc, 1)
+        self.assertIn('has not been planned yet', merged)
+        self.assertIn('novel plan stories 1 --overwrite --allow-fallback', merged)
+        self.assertIn('novel plan chapters 1 --overwrite', merged)
+
+    def test_write_reports_continue_planning_when_target_exceeds_planned_range(self):
+        paths = self._init_project('write-needs-more-planning')
+        cli._dump_yaml(
+            paths.outline / 'volume-01-chapters.yml',
+            {
+                'chapters': [
+                    {
+                        'chapter': 1,
+                        'title': '已规划章节',
+                        'story_unit_id': 'v01-s01',
+                        'goal': 'test',
+                    }
+                ]
+            },
+        )
+        out = io.StringIO()
+        err = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = cli._handle_write(
+                argparse.Namespace(range='3', fast=False, minimal=False, dry_run=False, no_rag=False)
+            )
+        merged = out.getvalue() + err.getvalue()
+        self.assertEqual(rc, 1)
+        self.assertIn('Current plans only go up to chapter 0001', merged)
+        self.assertIn('Continue planning first', merged)
+
     def test_generate_idea_outline_fills_missing_supporting_characters(self):
         paths = self._init_project('idea-llm-fill')
         cfg = default_config()
         cfg['llm']['base_url'] = 'https://example.com/v1'
         cfg['llm']['model'] = 'demo-model'
-        responses = [
-            '# Global Outline\n\n## 核心想法\n- LLM generated premise\n\n## 主角成长弧线\n- 韩知远从被动求生走向主动组局。\n\n## 世界钩子\n- 底层想翻盘，必须先学会组织人与资源。\n',
-            '# World\n\n## 世界概况\n- 资源与地位高度绑定。\n\n## 时代与地域\n- 故事开在资源枯竭边区。\n\n## 社会结构\n- 宗门与矿区势力共同压住底层。\n\n## 资源与生产\n- 修炼资源由上层统一切配。\n\n## 力量体系\n- 力量并不只看境界，还看谁能掌握流通节点。\n\n## 主要势力\n- 宗门、矿区互助会、地方豪强。\n\n## 核心矛盾\n- 底层只能被动承受抽取。\n\n## 核心约束\n- 任何公开结盟都会先被打压。\n',
-            '# Plot Blueprint\n\n## Opening\n- 韩知远被逼着在矿区做最危险的活。\n\n## Midpoint\n- 他发现只靠个人硬撑根本活不下去。\n\n## Finale\n- 他第一次把散乱的人组织成一股力量。\n\n## Volume 01 Opening Conflict\n- 矿区名额被豪强强占。\n\n## Volume 01 Midpoint Shift\n- 主角意识到真正的筹码是人和信息。\n\n## Volume 01 Final Hook\n- 他的动作开始被更高层盯上。\n',
-            '# Volume 01\n\n## 本卷定位\n- 用一次底层自救行动立住主角路线。\n\n## 本卷主线目标\n- 把分散的底层人手拧成可用力量。\n\n## 核心冲突\n- 上层抽取资源\n- 底层互不信任\n\n## 关键阶段\n- 被逼入局\n- 试探结盟\n- 首次反制\n- 更强势力注意到他\n\n## 卷一起点事件\n- 韩知远所在矿队被推去送死。\n\n## 卷一中段变化\n- 他第一次发现组织能力比硬拼更有效。\n\n## 卷一卷末钩子\n- 一个更大的势力开始调查这股新冒头的力量。\n\n## 卷末状态\n- 主角站稳第一步，但也被迫暴露。\n',
-            'characters:\n  - id: hero\n    name: 韩知远\n    role: protagonist\n    faction: 矿区底层\n    goal: 先活下来，再把底层人组织起来\n    flaw: 太习惯一个人扛事\n    worldview: 人不抱团就只能被一层层吃掉\n    background: 长期在矿区最底层求生\n    current_status: 刚被推到最危险的位置\n    skills:\n      - 观察局势\n      - 临场应对\n    resources:\n      - 少量熟人\n    relations: []\n  - id: ally-custom\n    name: 顾行舟\n    role: supporting\n    faction: 矿工互助会\n    goal: 保住矿工互助会的火种\n    flaw: 太谨慎，不敢轻信新人\n    worldview: 人要先结成队伍，才能不被各个击破\n    background: 长期帮矿工们处理暗线联络\n    current_status: 正在暗中联络可信的人\n    skills:\n      - 联络\n      - 侦察\n    resources:\n      - 矿区人脉\n    relations: []\n',
-            'cheats:\n  - id: group-ledger\n    owner: hero\n    name: 人势账册\n    source: 常年记账时养成的异常观察力\n    type: insight\n    rules:\n      - 能快速看清一群人之间的利害与裂缝\n      - 不能直接替代行动\n    cost: 每次强行梳理局势都会消耗精力\n    current_use: 卷一先用来判断谁能结盟\n',
-        ]
-        with patch.object(cli, 'generate_text', side_effect=responses):
+        def fake_generate_text(_cfg, *, user_prompt, **_kwargs):
+            section_responses = {
+                '## 核心想法': '## 核心想法\n- LLM generated premise\n',
+                '## 主角成长弧线': '## 主角成长弧线\n- 韩知远从被动求生走向主动组局。\n',
+                '## 世界钩子': '## 世界钩子\n- 底层想翻盘，必须先学会组织人与资源。\n',
+                '## 世界概况': '## 世界概况\n- 资源与地位高度绑定。\n',
+                '## 时代与地域': '## 时代与地域\n- 故事开在资源枯竭边区。\n',
+                '## 社会结构': '## 社会结构\n- 宗门与矿区势力共同压住底层。\n',
+                '## 资源与生产': '## 资源与生产\n- 修炼资源由上层统一切配。\n',
+                '## 力量体系': '## 力量体系\n- 力量并不只看境界，还看谁能掌握流通节点。\n',
+                '## 主要势力': '## 主要势力\n- 宗门、矿区互助会、地方豪强。\n',
+                '## 核心矛盾': '## 核心矛盾\n- 底层只能被动承受抽取。\n',
+                '## 核心约束': '## 核心约束\n- 任何公开结盟都会先被打压。\n',
+                '## Opening': '## Opening\n- 韩知远被逼着在矿区做最危险的活。\n',
+                '## Midpoint': '## Midpoint\n- 他发现只靠个人硬撑根本活不下去。\n',
+                '## Finale': '## Finale\n- 他第一次把散乱的人组织成一股力量。\n',
+                '## Volume 01 Opening Conflict': '## Volume 01 Opening Conflict\n- 矿区名额被豪强强占。\n',
+                '## Volume 01 Midpoint Shift': '## Volume 01 Midpoint Shift\n- 主角意识到真正的筹码是人和信息。\n',
+                '## Volume 01 Final Hook': '## Volume 01 Final Hook\n- 他的动作开始被更高层盯上。\n',
+                '## 本卷定位': '## 本卷定位\n- 用一次底层自救行动立住主角路线。\n',
+                '## 本卷主线目标': '## 本卷主线目标\n- 把分散的底层人手拧成可用力量。\n',
+                '## 核心冲突': '## 核心冲突\n- 上层抽取资源\n- 底层互不信任\n',
+                '## 关键阶段': '## 关键阶段\n- 被逼入局\n- 试探结盟\n- 首次反制\n- 更强势力注意到他\n',
+                '## 卷一起点事件': '## 卷一起点事件\n- 韩知远所在矿队被推去送死。\n',
+                '## 卷一中段变化': '## 卷一中段变化\n- 他第一次发现组织能力比硬拼更有效。\n',
+                '## 卷一卷末钩子': '## 卷一卷末钩子\n- 一个更大的势力开始调查这股新冒头的力量。\n',
+                '## 卷末状态': '## 卷末状态\n- 主角站稳第一步，但也被迫暴露。\n',
+            }
+            for heading, response in section_responses.items():
+                if f'Now write only the section `{heading}`' in user_prompt:
+                    return response
+            if 'Write one protagonist card as YAML only.' in user_prompt:
+                return 'character:\n  id: hero\n  name: 韩知远\n  role: protagonist\n  faction: 矿区底层\n  goal: 先活下来，再把底层人组织起来\n  flaw: 太习惯一个人扛事\n  worldview: 人不抱团就只能被一层层吃掉\n  background: 长期在矿区最底层求生\n  current_status: 刚被推到最危险的位置\n  skills:\n    - 观察局势\n    - 临场应对\n  resources:\n    - 少量熟人\n  relations: []\n'
+            if 'Write supporting characters as YAML only.' in user_prompt:
+                return 'characters:\n  - id: ally-custom\n    name: 顾行舟\n    role: supporting\n    faction: 矿工互助会\n    goal: 保住矿工互助会的火种\n    flaw: 太谨慎，不敢轻信新人\n    worldview: 人要先结成队伍，才能不被各个击破\n    background: 长期帮矿工们处理暗线联络\n    current_status: 正在暗中联络可信的人\n    skills:\n      - 联络\n      - 侦察\n    resources:\n      - 矿区人脉\n    relations: []\n'
+            return 'cheats:\n  - id: group-ledger\n    owner: hero\n    name: 人势账册\n    source: 常年记账时养成的异常观察力\n    type: insight\n    rules:\n      - 能快速看清一群人之间的利害与裂缝\n      - 不能直接替代行动\n    cost: 每次强行梳理局势都会消耗精力\n    current_use: 卷一先用来判断谁能结盟\n'
+        with patch.object(cli, 'generate_text', side_effect=fake_generate_text):
             payload, llm_used, note = cli._generate_idea_outline(
                 paths,
                 cfg,
@@ -399,6 +503,7 @@ class PlanTests(CwdMixin, unittest.TestCase):
         self.assertIn('Write the file global-outline.md in Chinese markdown only.', users)
         self.assertIn('Write the file characters.yml as YAML only.', users)
         self.assertIn('Existing cheats YAML', users)
+        self.assertIn('Now write only the section', users)
         self.assertNotIn('问题：', users)
         self.assertIn('Prompt capture premise', payload['global_outline'])
         self.assertIn('split text calls', note)
@@ -464,15 +569,41 @@ class PlanTests(CwdMixin, unittest.TestCase):
         cfg = default_config()
         cfg['llm']['base_url'] = 'https://example.com/v1'
         cfg['llm']['model'] = 'demo-model'
-        responses = [
-            '# Global Outline\n\n## 核心想法\n- 武魂残缺少年借观测能力逆推强者路径\n\n## 主角成长弧线\n- 从被轻视者走向敢于反杀命运的人\n\n## 世界钩子\n- 人人修武魂，但真正决定胜负的是看不见的缺陷与代价\n',
-            '# World\n\n## 世界概况\n- 这是一个武魂等级决定地位的世界。\n\n## 时代与地域\n- 故事发生在武魂都市时代。\n\n## 社会结构\n- 家族、宗门与官方共同维持秩序。\n\n## 资源与生产\n- 武魂资源决定修炼速度。\n\n## 力量体系\n- 武魂并非只有等级，还有缺陷与演化路线。\n\n## 主要势力\n- 宗门、家族、黑市。\n\n## 核心矛盾\n- 最弱武魂者被系统性压制。\n\n## 核心约束\n- 主角的能力一旦暴露就会被围猎。\n',
-            '# Plot Blueprint\n\n## Opening\n- 主角因最弱武魂被逼到退无可退。\n\n## Midpoint\n- 第一次利用观测能力实现反制。\n\n## Finale\n- 赢下阶段胜利后被更高层势力盯上。\n\n## Volume 01 Opening Conflict\n- 宗门考核当众受辱。\n\n## Volume 01 Midpoint Shift\n- 发现自己看到的是武魂缺陷而非普通破绽。\n\n## Volume 01 Final Hook\n- 真正的天才和大势力开始注意到他。\n',
-            '# Volume 01\n\n## 本卷定位\n- 卷一起盘先立住武魂世界规则与主角弱势处境。\n\n## 本卷主线目标\n- 拿到能改变评价与处境的第一次胜利。\n\n## 核心冲突\n- 被最弱武魂标签压制\n- 能力一旦暴露就会招来觊觎\n\n## 关键阶段\n- 受辱入局\n- 第一次观察破绽\n- 反制成功\n- 更大势力入场\n\n## 卷一起点事件\n- 宗门考核当众受辱。\n\n## 卷一中段变化\n- 发现自己看到的是武魂缺陷而非普通破绽。\n\n## 卷一卷末钩子\n- 真正的天才和大势力开始注意到他。\n\n## 卷末状态\n- 主角脱离最底层评价，但也失去低调空间。\n',
-            'characters:\n  - id: hero\n    name: 顾昭\n    role: protagonist\n    faction: 无\n    goal: 先摆脱废武魂标签，再一步步改写命运\n    flaw: 太想证明自己，容易在关键处冒险过头\n    worldview: 不接受别人替自己定义上限\n    background: 出身普通支脉，从小被当成无法翻身的人\n    current_status: 还在最底层挣扎\n    skills:\n      - 观测破绽\n      - 快速判断\n    resources:\n      - 少量观察样本\n    relations: []\n  - id: ally-01\n    name: 林霜\n    role: supporting\n    faction: 宗门外门\n    goal: 保住师门名额\n    flaw: 先求稳\n    worldview: 先活下来再谈翻盘\n    background: 长期在宗门边缘求生\n    current_status: 表面冷淡但在暗中观察主角\n    skills:\n      - 情报\n      - 试探\n    resources:\n      - 内门消息\n    relations: []\n  - id: rival-01\n    name: 韩烈\n    role: antagonist\n    faction: 韩家\n    goal: 踩死所有可能威胁自己的人\n    flaw: 过度自信\n    worldview: 弱者不配拥有资源\n    background: 天赋优越的家族子弟\n    current_status: 把主角当成取乐对象\n    skills:\n      - 压制\n      - 挑衅\n    resources:\n      - 家族支持\n    relations: []\n  - id: swing-01\n    name: 许观\n    role: supporting\n    faction: 黑市\n    goal: 寻找最值得下注的一方\n    flaw: 立场不稳\n    worldview: 立场取决于收益变化\n    background: 常年游走灰色地带\n    current_status: 在各方之间摇摆\n    skills:\n      - 交易\n      - 放风\n    resources:\n      - 黑市关系\n    relations: []\n',
-            'cheats:\n  - id: martial-eye\n    owner: hero\n    name: 缺陷视界\n    source: 残缺武魂在古碑照映下异变\n    type: insight\n    rules:\n      - 能看到别人武魂缺陷与演化路线\n      - 只能给出方向，不能代替修炼\n    cost: 每次深看都会透支精神并增加暴露风险\n    current_use: 卷一先用来拆穿天才与强敌的表面优势\n',
-        ]
-        with patch.object(cli, 'generate_text', side_effect=responses):
+        def fake_generate_text(_cfg, *, user_prompt, **_kwargs):
+            section_responses = {
+                '## 核心想法': '## 核心想法\n- 武魂残缺少年借观测能力逆推强者路径\n',
+                '## 主角成长弧线': '## 主角成长弧线\n- 从被轻视者走向敢于反杀命运的人\n',
+                '## 世界钩子': '## 世界钩子\n- 人人修武魂，但真正决定胜负的是看不见的缺陷与代价\n',
+                '## 世界概况': '## 世界概况\n- 这是一个武魂等级决定地位的世界。\n',
+                '## 时代与地域': '## 时代与地域\n- 故事发生在武魂都市时代。\n',
+                '## 社会结构': '## 社会结构\n- 家族、宗门与官方共同维持秩序。\n',
+                '## 资源与生产': '## 资源与生产\n- 武魂资源决定修炼速度。\n',
+                '## 力量体系': '## 力量体系\n- 武魂并非只有等级，还有缺陷与演化路线。\n',
+                '## 主要势力': '## 主要势力\n- 宗门、家族、黑市。\n',
+                '## 核心矛盾': '## 核心矛盾\n- 最弱武魂者被系统性压制。\n',
+                '## 核心约束': '## 核心约束\n- 主角的能力一旦暴露就会被围猎。\n',
+                '## Opening': '## Opening\n- 主角因最弱武魂被逼到退无可退。\n',
+                '## Midpoint': '## Midpoint\n- 第一次利用观测能力实现反制。\n',
+                '## Finale': '## Finale\n- 赢下阶段胜利后被更高层势力盯上。\n',
+                '## Volume 01 Opening Conflict': '## Volume 01 Opening Conflict\n- 宗门考核当众受辱。\n',
+                '## Volume 01 Midpoint Shift': '## Volume 01 Midpoint Shift\n- 发现自己看到的是武魂缺陷而非普通破绽。\n',
+                '## Volume 01 Final Hook': '## Volume 01 Final Hook\n- 真正的天才和大势力开始注意到他。\n',
+                '## 本卷定位': '## 本卷定位\n- 卷一起盘先立住武魂世界规则与主角弱势处境。\n',
+                '## 本卷主线目标': '## 本卷主线目标\n- 拿到能改变评价与处境的第一次胜利。\n',
+                '## 核心冲突': '## 核心冲突\n- 被最弱武魂标签压制\n- 能力一旦暴露就会招来觊觎\n',
+                '## 关键阶段': '## 关键阶段\n- 受辱入局\n- 第一次观察破绽\n- 反制成功\n- 更大势力入场\n',
+                '## 卷一起点事件': '## 卷一起点事件\n- 宗门考核当众受辱。\n',
+                '## 卷一中段变化': '## 卷一中段变化\n- 发现自己看到的是武魂缺陷而非普通破绽。\n',
+                '## 卷一卷末钩子': '## 卷一卷末钩子\n- 真正的天才和大势力开始注意到他。\n',
+                '## 卷末状态': '## 卷末状态\n- 主角脱离最底层评价，但也失去低调空间。\n',
+            }
+            for heading, response in section_responses.items():
+                if f'Now write only the section `{heading}`' in user_prompt:
+                    return response
+            if 'characters.yml' in user_prompt:
+                return 'characters:\n  - id: hero\n    name: 顾昭\n    role: protagonist\n    faction: 无\n    goal: 先摆脱废武魂标签，再一步步改写命运\n    flaw: 太想证明自己，容易在关键处冒险过头\n    worldview: 不接受别人替自己定义上限\n    background: 出身普通支脉，从小被当成无法翻身的人\n    current_status: 还在最底层挣扎\n    skills:\n      - 观测破绽\n      - 快速判断\n    resources:\n      - 少量观察样本\n    relations: []\n  - id: ally-01\n    name: 林霜\n    role: supporting\n    faction: 宗门外门\n    goal: 保住师门名额\n    flaw: 先求稳\n    worldview: 先活下来再谈翻盘\n    background: 长期在宗门边缘求生\n    current_status: 表面冷淡但在暗中观察主角\n    skills:\n      - 情报\n      - 试探\n    resources:\n      - 内门消息\n    relations: []\n  - id: rival-01\n    name: 韩烈\n    role: antagonist\n    faction: 韩家\n    goal: 踩死所有可能威胁自己的人\n    flaw: 过度自信\n    worldview: 弱者不配拥有资源\n    background: 天赋优越的家族子弟\n    current_status: 把主角当成取乐对象\n    skills:\n      - 压制\n      - 挑衅\n    resources:\n      - 家族支持\n    relations: []\n  - id: swing-01\n    name: 许观\n    role: supporting\n    faction: 黑市\n    goal: 寻找最值得下注的一方\n    flaw: 立场不稳\n    worldview: 立场取决于收益变化\n    background: 常年游走灰色地带\n    current_status: 在各方之间摇摆\n    skills:\n      - 交易\n      - 放风\n    resources:\n      - 黑市关系\n    relations: []\n'
+            return 'cheats:\n  - id: martial-eye\n    owner: hero\n    name: 缺陷视界\n    source: 残缺武魂在古碑照映下异变\n    type: insight\n    rules:\n      - 能看到别人武魂缺陷与演化路线\n      - 只能给出方向，不能代替修炼\n    cost: 每次深看都会透支精神并增加暴露风险\n    current_use: 卷一先用来拆穿天才与强敌的表面优势\n'
+        with patch.object(cli, 'generate_text', side_effect=fake_generate_text):
             payload, llm_used, note = cli._generate_idea_outline(
                 paths,
                 cfg,
@@ -493,16 +624,44 @@ class PlanTests(CwdMixin, unittest.TestCase):
         cfg = default_config()
         cfg['llm']['base_url'] = 'https://example.com/v1'
         cfg['llm']['model'] = 'demo-model'
-        responses = [
-            '# Global Outline\n\n## 核心想法\n- 武魂残缺少年借观测能力逆推强者路径\n\n## 主角成长弧线\n- 从被轻视者走向敢于反杀命运的人\n\n## 世界钩子\n- 人人修武魂，但真正决定胜负的是看不见的缺陷与代价\n',
-            '# World\n\n## 世界概况\n- 这是一个武魂等级决定地位的世界。\n\n## 时代与地域\n- 故事发生在武魂都市时代。\n\n## 社会结构\n- 家族、宗门与官方共同维持秩序。\n\n## 资源与生产\n- 武魂资源决定修炼速度。\n\n## 力量体系\n- 武魂并非只有等级，还有缺陷与演化路线。\n\n## 主要势力\n- 宗门、家族、黑市。\n\n## 核心矛盾\n- 最弱武魂者被系统性压制。\n\n## 核心约束\n- 主角的能力一旦暴露就会被围猎。\n',
-            '# Plot Blueprint\n\n## Opening\n- 主角因最弱武魂被逼到退无可退。\n\n## Midpoint\n- 第一次利用观测能力实现反制。\n\n## Finale\n- 赢下阶段胜利后被更高层势力盯上。\n\n## Volume 01 Opening Conflict\n- 宗门考核当众受辱。\n\n## Volume 01 Midpoint Shift\n- 发现自己看到的是武魂缺陷而非普通破绽。\n\n## Volume 01 Final Hook\n- 真正的天才和大势力开始注意到他。\n',
-            '# Volume 01\n\n## 本卷定位\n- 卷一起盘先立住武魂世界规则与主角弱势处境。\n\n## 本卷主线目标\n- 拿到能改变评价与处境的第一次胜利。\n\n## 核心冲突\n- 被最弱武魂标签压制\n- 能力一旦暴露就会招来觊觎\n\n## 关键阶段\n- 受辱入局\n- 第一次观察破绽\n',
-            '## 卷一起点事件\n- 宗门考核当众受辱。\n\n## 卷一中段变化\n- 发现自己看到的是武魂缺陷而非普通破绽。\n\n## 卷一卷末钩子\n- 真正的天才和大势力开始注意到他。\n\n## 卷末状态\n- 主角脱离最底层评价，但也失去低调空间。\n',
-            'characters:\n  - id: hero\n    name: 顾昭\n    role: protagonist\n    faction: 无\n    goal: 先摆脱废武魂标签，再一步步改写命运\n    flaw: 太想证明自己，容易在关键处冒险过头\n    worldview: 不接受别人替自己定义上限\n    background: 出身普通支脉，从小被当成无法翻身的人\n    current_status: 还在最底层挣扎\n    skills:\n      - 观测破绽\n      - 快速判断\n    resources:\n      - 少量观察样本\n    relations: []\n  - id: ally-01\n    name: 林霜\n    role: supporting\n    faction: 宗门外门\n    goal: 保住师门名额\n    flaw: 先求稳\n    worldview: 先活下来再谈翻盘\n    background: 长期在宗门边缘求生\n    current_status: 表面冷淡但在暗中观察主角\n    skills:\n      - 情报\n      - 试探\n    resources:\n      - 内门消息\n    relations: []\n  - id: rival-01\n    name: 韩烈\n    role: antagonist\n    faction: 韩家\n    goal: 踩死所有可能威胁自己的人\n    flaw: 过度自信\n    worldview: 弱者不配拥有资源\n    background: 天赋优越的家族子弟\n    current_status: 把主角当成取乐对象\n    skills:\n      - 压制\n      - 挑衅\n    resources:\n      - 家族支持\n    relations: []\n  - id: swing-01\n    name: 许观\n    role: supporting\n    faction: 黑市\n    goal: 寻找最值得下注的一方\n    flaw: 立场不稳\n    worldview: 立场取决于收益变化\n    background: 常年游走灰色地带\n    current_status: 在各方之间摇摆\n    skills:\n      - 交易\n      - 放风\n    resources:\n      - 黑市关系\n    relations: []\n',
-            'cheats:\n  - id: martial-eye\n    owner: hero\n    name: 缺陷视界\n    source: 残缺武魂在古碑照映下异变\n    type: insight\n    rules:\n      - 能看到别人武魂缺陷与演化路线\n      - 只能给出方向，不能代替修炼\n    cost: 每次深看都会透支精神并增加暴露风险\n    current_use: 卷一先用来拆穿天才与强敌的表面优势\n',
-        ]
-        with patch.object(cli, 'generate_text', side_effect=responses):
+        def fake_generate_text(_cfg, *, user_prompt, **_kwargs):
+            if 'Now write only the section `## 关键阶段`' in user_prompt and 'Current partial text' not in user_prompt:
+                return '## 关键阶段\n- 受辱入局\n- 第一次观察破绽'
+            if 'Continue the same text from where you stopped.' in user_prompt:
+                return '\n- 反制成功\n- 更大势力入场\n'
+            section_responses = {
+                '## 核心想法': '## 核心想法\n- 武魂残缺少年借观测能力逆推强者路径\n',
+                '## 主角成长弧线': '## 主角成长弧线\n- 从被轻视者走向敢于反杀命运的人\n',
+                '## 世界钩子': '## 世界钩子\n- 人人修武魂，但真正决定胜负的是看不见的缺陷与代价\n',
+                '## 世界概况': '## 世界概况\n- 这是一个武魂等级决定地位的世界。\n',
+                '## 时代与地域': '## 时代与地域\n- 故事发生在武魂都市时代。\n',
+                '## 社会结构': '## 社会结构\n- 家族、宗门与官方共同维持秩序。\n',
+                '## 资源与生产': '## 资源与生产\n- 武魂资源决定修炼速度。\n',
+                '## 力量体系': '## 力量体系\n- 武魂并非只有等级，还有缺陷与演化路线。\n',
+                '## 主要势力': '## 主要势力\n- 宗门、家族、黑市。\n',
+                '## 核心矛盾': '## 核心矛盾\n- 最弱武魂者被系统性压制。\n',
+                '## 核心约束': '## 核心约束\n- 主角的能力一旦暴露就会被围猎。\n',
+                '## Opening': '## Opening\n- 主角因最弱武魂被逼到退无可退。\n',
+                '## Midpoint': '## Midpoint\n- 第一次利用观测能力实现反制。\n',
+                '## Finale': '## Finale\n- 赢下阶段胜利后被更高层势力盯上。\n',
+                '## Volume 01 Opening Conflict': '## Volume 01 Opening Conflict\n- 宗门考核当众受辱。\n',
+                '## Volume 01 Midpoint Shift': '## Volume 01 Midpoint Shift\n- 发现自己看到的是武魂缺陷而非普通破绽。\n',
+                '## Volume 01 Final Hook': '## Volume 01 Final Hook\n- 真正的天才和大势力开始注意到他。\n',
+                '## 本卷定位': '## 本卷定位\n- 卷一起盘先立住武魂世界规则与主角弱势处境。\n',
+                '## 本卷主线目标': '## 本卷主线目标\n- 拿到能改变评价与处境的第一次胜利。\n',
+                '## 核心冲突': '## 核心冲突\n- 被最弱武魂标签压制\n- 能力一旦暴露就会招来觊觎\n',
+                '## 卷一起点事件': '## 卷一起点事件\n- 宗门考核当众受辱。\n',
+                '## 卷一中段变化': '## 卷一中段变化\n- 发现自己看到的是武魂缺陷而非普通破绽。\n',
+                '## 卷一卷末钩子': '## 卷一卷末钩子\n- 真正的天才和大势力开始注意到他。\n',
+                '## 卷末状态': '## 卷末状态\n- 主角脱离最底层评价，但也失去低调空间。\n',
+            }
+            for heading, response in section_responses.items():
+                if f'Now write only the section `{heading}`' in user_prompt:
+                    return response
+            if 'characters.yml' in user_prompt:
+                return 'characters:\n  - id: hero\n    name: 顾昭\n    role: protagonist\n    faction: 无\n    goal: 先摆脱废武魂标签，再一步步改写命运\n    flaw: 太想证明自己，容易在关键处冒险过头\n    worldview: 不接受别人替自己定义上限\n    background: 出身普通支脉，从小被当成无法翻身的人\n    current_status: 还在最底层挣扎\n    skills:\n      - 观测破绽\n      - 快速判断\n    resources:\n      - 少量观察样本\n    relations: []\n  - id: ally-01\n    name: 林霜\n    role: supporting\n    faction: 宗门外门\n    goal: 保住师门名额\n    flaw: 先求稳\n    worldview: 先活下来再谈翻盘\n    background: 长期在宗门边缘求生\n    current_status: 表面冷淡但在暗中观察主角\n    skills:\n      - 情报\n      - 试探\n    resources:\n      - 内门消息\n    relations: []\n  - id: rival-01\n    name: 韩烈\n    role: antagonist\n    faction: 韩家\n    goal: 踩死所有可能威胁自己的人\n    flaw: 过度自信\n    worldview: 弱者不配拥有资源\n    background: 天赋优越的家族子弟\n    current_status: 把主角当成取乐对象\n    skills:\n      - 压制\n      - 挑衅\n    resources:\n      - 家族支持\n    relations: []\n  - id: swing-01\n    name: 许观\n    role: supporting\n    faction: 黑市\n    goal: 寻找最值得下注的一方\n    flaw: 立场不稳\n    worldview: 立场取决于收益变化\n    background: 常年游走灰色地带\n    current_status: 在各方之间摇摆\n    skills:\n      - 交易\n      - 放风\n    resources:\n      - 黑市关系\n    relations: []\n'
+            return 'cheats:\n  - id: martial-eye\n    owner: hero\n    name: 缺陷视界\n    source: 残缺武魂在古碑照映下异变\n    type: insight\n    rules:\n      - 能看到别人武魂缺陷与演化路线\n      - 只能给出方向，不能代替修炼\n    cost: 每次深看都会透支精神并增加暴露风险\n    current_use: 卷一先用来拆穿天才与强敌的表面优势\n'
+        with patch.object(cli, 'generate_text', side_effect=fake_generate_text):
             payload, llm_used, note = cli._generate_idea_outline(
                 paths,
                 cfg,
@@ -522,16 +681,48 @@ class PlanTests(CwdMixin, unittest.TestCase):
         cfg = default_config()
         cfg['llm']['base_url'] = 'https://example.com/v1'
         cfg['llm']['model'] = 'demo-model'
-        responses = [
-            '# Global Outline\n\n## 核心想法\n- 武魂残缺少年借观测能力逆推强者路径\n\n## 主角成长弧线\n- 从被轻视者走向敢于反杀命运的人\n\n## 世界钩子\n- 人人修武魂，但真正决定胜负的是看不见的缺陷与代价\n',
-            '# World\n\n## 世界概况\n- 这是一个武魂等级决定地位的世界。\n\n## 时代与地域\n- 故事发生在武魂都市时代。\n\n## 社会结构\n- 家族、宗门与官方共同维持秩序。\n\n## 资源与生产\n- 武魂资源决定修炼速度。\n\n## 力量体系\n- 武魂并非只有等级，还有缺陷与演化路线。\n\n## 主要势力\n- 宗门、家族、黑市。\n\n## 核心矛盾\n- 最弱武魂者被系统性压制。\n\n## 核心约束\n- 主角的能力一旦暴露就会被围',
-            '猎，而且越往后越难隐藏。\n',
-            '# Plot Blueprint\n\n## Opening\n- 主角因最弱武魂被逼到退无可退。\n\n## Midpoint\n- 第一次利用观测能力实现反制。\n\n## Finale\n- 赢下阶段胜利后被更高层势力盯上。\n\n## Volume 01 Opening Conflict\n- 宗门考核当众受辱。\n\n## Volume 01 Midpoint Shift\n- 发现自己看到的是武魂缺陷而非普通破绽。\n\n## Volume 01 Final Hook\n- 真正的天才和大势力开始注意到他。\n',
-            '# Volume 01\n\n## 本卷定位\n- 卷一起盘先立住武魂世界规则与主角弱势处境。\n\n## 本卷主线目标\n- 拿到能改变评价与处境的第一次胜利。\n\n## 核心冲突\n- 被最弱武魂标签压制\n- 能力一旦暴露就会招来觊觎\n\n## 关键阶段\n- 受辱入局\n- 第一次观察破绽\n- 反制成功\n- 更大势力入场\n\n## 卷一起点事件\n- 宗门考核当众受辱。\n\n## 卷一中段变化\n- 发现自己看到的是武魂缺陷而非普通破绽。\n\n## 卷一卷末钩子\n- 真正的天才和大势力开始注意到他。\n\n## 卷末状态\n- 主角脱离最底层评价，但也失去低调空间。\n',
-            'characters:\n  - id: hero\n    name: 顾昭\n    role: protagonist\n    faction: 无\n    goal: 先摆脱废武魂标签，再一步步改写命运\n    flaw: 太想证明自己，容易在关键处冒险过头\n    worldview: 不接受别人替自己定义上限\n    background: 出身普通支脉，从小被当成无法翻身的人\n    current_status: 还在最底层挣扎\n    skills:\n      - 观测破绽\n      - 快速判断\n    resources:\n      - 少量观察样本\n    relations: []\n  - id: ally-01\n    name: 林霜\n    role: supporting\n    faction: 宗门外门\n    goal: 保住师门名额\n    flaw: 先求稳\n    worldview: 先活下来再谈翻盘\n    background: 长期在宗门边缘求生\n    current_status: 表面冷淡但在暗中观察主角\n    skills:\n      - 情报\n      - 试探\n    resources:\n      - 内门消息\n    relations: []\n  - id: rival-01\n    name: 韩烈\n    role: antagonist\n    faction: 韩家\n    goal: 踩死所有可能威胁自己的人\n    flaw: 过度自信\n    worldview: 弱者不配拥有资源\n    background: 天赋优越的家族子弟\n    current_status: 把主角当成取乐对象\n    skills:\n      - 压制\n      - 挑衅\n    resources:\n      - 家族支持\n    relations: []\n  - id: swing-01\n    name: 许观\n    role: supporting\n    faction: 黑市\n    goal: 寻找最值得下注的一方\n    flaw: 立场不稳\n    worldview: 立场取决于收益变化\n    background: 常年游走灰色地带\n    current_status: 在各方之间摇摆\n    skills:\n      - 交易\n      - 放风\n    resources:\n      - 黑市关系\n    relations: []\n',
-            'cheats:\n  - id: martial-eye\n    owner: hero\n    name: 缺陷视界\n    source: 残缺武魂在古碑照映下异变\n    type: insight\n    rules:\n      - 能看到别人武魂缺陷与演化路线\n      - 只能给出方向，不能代替修炼\n    cost: 每次深看都会透支精神并增加暴露风险\n    current_use: 卷一先用来拆穿天才与强敌的表面优势\n',
-        ]
-        with patch.object(cli, 'generate_text', side_effect=responses):
+        def fake_generate_text(_cfg, *, user_prompt, **_kwargs):
+            if (
+                'Now write only the section `## 核心约束`' in user_prompt
+                and 'Current partial text' not in user_prompt
+                and 'appears cut off near the end' not in user_prompt
+            ):
+                return '## 核心约束\n- 主角的能力一旦暴露就会被围'
+            if 'Continue the same text from where you stopped.' in user_prompt or 'appears cut off near the end' in user_prompt:
+                return '猎，而且越往后越难隐藏。\n'
+            section_responses = {
+                '## 核心想法': '## 核心想法\n- 武魂残缺少年借观测能力逆推强者路径\n',
+                '## 主角成长弧线': '## 主角成长弧线\n- 从被轻视者走向敢于反杀命运的人\n',
+                '## 世界钩子': '## 世界钩子\n- 人人修武魂，但真正决定胜负的是看不见的缺陷与代价\n',
+                '## 世界概况': '## 世界概况\n- 这是一个武魂等级决定地位的世界。\n',
+                '## 时代与地域': '## 时代与地域\n- 故事发生在武魂都市时代。\n',
+                '## 社会结构': '## 社会结构\n- 家族、宗门与官方共同维持秩序。\n',
+                '## 资源与生产': '## 资源与生产\n- 武魂资源决定修炼速度。\n',
+                '## 力量体系': '## 力量体系\n- 武魂并非只有等级，还有缺陷与演化路线。\n',
+                '## 主要势力': '## 主要势力\n- 宗门、家族、黑市。\n',
+                '## 核心矛盾': '## 核心矛盾\n- 最弱武魂者被系统性压制。\n',
+                '## Opening': '## Opening\n- 主角因最弱武魂被逼到退无可退。\n',
+                '## Midpoint': '## Midpoint\n- 第一次利用观测能力实现反制。\n',
+                '## Finale': '## Finale\n- 赢下阶段胜利后被更高层势力盯上。\n',
+                '## Volume 01 Opening Conflict': '## Volume 01 Opening Conflict\n- 宗门考核当众受辱。\n',
+                '## Volume 01 Midpoint Shift': '## Volume 01 Midpoint Shift\n- 发现自己看到的是武魂缺陷而非普通破绽。\n',
+                '## Volume 01 Final Hook': '## Volume 01 Final Hook\n- 真正的天才和大势力开始注意到他。\n',
+                '## 本卷定位': '## 本卷定位\n- 卷一起盘先立住武魂世界规则与主角弱势处境。\n',
+                '## 本卷主线目标': '## 本卷主线目标\n- 拿到能改变评价与处境的第一次胜利。\n',
+                '## 核心冲突': '## 核心冲突\n- 被最弱武魂标签压制\n- 能力一旦暴露就会招来觊觎\n',
+                '## 关键阶段': '## 关键阶段\n- 受辱入局\n- 第一次观察破绽\n- 反制成功\n- 更大势力入场\n',
+                '## 卷一起点事件': '## 卷一起点事件\n- 宗门考核当众受辱。\n',
+                '## 卷一中段变化': '## 卷一中段变化\n- 发现自己看到的是武魂缺陷而非普通破绽。\n',
+                '## 卷一卷末钩子': '## 卷一卷末钩子\n- 真正的天才和大势力开始注意到他。\n',
+                '## 卷末状态': '## 卷末状态\n- 主角脱离最底层评价，但也失去低调空间。\n',
+            }
+            for heading, response in section_responses.items():
+                if f'Now write only the section `{heading}`' in user_prompt:
+                    return response
+            if 'characters.yml' in user_prompt:
+                return 'characters:\n  - id: hero\n    name: 顾昭\n    role: protagonist\n    faction: 无\n    goal: 先摆脱废武魂标签，再一步步改写命运\n    flaw: 太想证明自己，容易在关键处冒险过头\n    worldview: 不接受别人替自己定义上限\n    background: 出身普通支脉，从小被当成无法翻身的人\n    current_status: 还在最底层挣扎\n    skills:\n      - 观测破绽\n      - 快速判断\n    resources:\n      - 少量观察样本\n    relations: []\n  - id: ally-01\n    name: 林霜\n    role: supporting\n    faction: 宗门外门\n    goal: 保住师门名额\n    flaw: 先求稳\n    worldview: 先活下来再谈翻盘\n    background: 长期在宗门边缘求生\n    current_status: 表面冷淡但在暗中观察主角\n    skills:\n      - 情报\n      - 试探\n    resources:\n      - 内门消息\n    relations: []\n  - id: rival-01\n    name: 韩烈\n    role: antagonist\n    faction: 韩家\n    goal: 踩死所有可能威胁自己的人\n    flaw: 过度自信\n    worldview: 弱者不配拥有资源\n    background: 天赋优越的家族子弟\n    current_status: 把主角当成取乐对象\n    skills:\n      - 压制\n      - 挑衅\n    resources:\n      - 家族支持\n    relations: []\n  - id: swing-01\n    name: 许观\n    role: supporting\n    faction: 黑市\n    goal: 寻找最值得下注的一方\n    flaw: 立场不稳\n    worldview: 立场取决于收益变化\n    background: 常年游走灰色地带\n    current_status: 在各方之间摇摆\n    skills:\n      - 交易\n      - 放风\n    resources:\n      - 黑市关系\n    relations: []\n'
+            return 'cheats:\n  - id: martial-eye\n    owner: hero\n    name: 缺陷视界\n    source: 残缺武魂在古碑照映下异变\n    type: insight\n    rules:\n      - 能看到别人武魂缺陷与演化路线\n      - 只能给出方向，不能代替修炼\n    cost: 每次深看都会透支精神并增加暴露风险\n    current_use: 卷一先用来拆穿天才与强敌的表面优势\n'
+        with patch.object(cli, 'generate_text', side_effect=fake_generate_text):
             payload, llm_used, note = cli._generate_idea_outline(
                 paths,
                 cfg,
@@ -550,17 +741,44 @@ class PlanTests(CwdMixin, unittest.TestCase):
         cfg = default_config()
         cfg['llm']['base_url'] = 'https://example.com/v1'
         cfg['llm']['model'] = 'demo-model'
-        responses = [
-            '# Global Outline\n\n## 核心想法\n- test\n\n## 主角成长弧线\n- test\n\n## 世界钩子\n- test\n',
-            '# World\n\n## 世界概况\n- test\n\n## 时代与地域\n- test\n\n## 社会结构\n- test\n\n## 资源与生产\n- test\n\n## 力量体系\n- test\n\n## 主要势力\n- test\n\n## 核心矛盾\n- test\n\n## 核心约束\n- test\n',
-            '# Plot Blueprint\n\n## Opening\n- test\n\n## Midpoint\n- test\n\n## Finale\n- test\n\n## Volume 01 Opening Conflict\n- test\n\n## Volume 01 Midpoint Shift\n- test\n\n## Volume 01 Final Hook\n- test\n',
-            '# Volume 01\n\n## 本卷定位\n- test\n\n## 本卷主线目标\n- test\n\n## 核心冲突\n- test\n\n## 关键阶段\n- test\n\n## 卷一起点事件\n- test\n\n## 卷一中段变化\n- test\n\n## 卷一卷末钩子\n- test\n\n## 卷末状态\n- test\n\n## 本卷金句\n\n> "废物的好处是没人对你有期待',
-            '> 但我偏要让他们记住我的名字。"\n',
-            'character:\n  id: hero\n  name: 顾昭\n  role: protagonist\n  faction: 外门\n  goal: test\n  flaw: test\n  worldview: test\n  background: test\n  current_status: test\n  skills:\n    - test\n  resources:\n    - test\n  relations: []\n',
-            'characters:\n  - id: ally-01\n    name: 林霜\n    role: supporting\n    faction: 外门\n    goal: test\n    flaw: test\n    worldview: test\n    background: test\n    current_status: test\n    skills:\n      - test\n    resources:\n      - test\n    relations: []\n  - id: rival-01\n    name: 韩烈\n    role: antagonist\n    faction: 韩家\n    goal: test\n    flaw: test\n    worldview: test\n    background: test\n    current_status: test\n    skills:\n      - test\n    resources:\n      - test\n    relations: []\n  - id: swing-01\n    name: 许观\n    role: supporting\n    faction: 黑市\n    goal: test\n    flaw: test\n    worldview: test\n    background: test\n    current_status: test\n    skills:\n      - test\n    resources:\n      - test\n    relations: []\n',
-            'cheats:\n  - id: martial-eye\n    owner: hero\n    name: 缺陷视界\n    source: test\n    type: insight\n    rules:\n      - test\n    cost: test\n    current_use: test\n',
-        ]
-        with patch.object(cli, 'generate_text', side_effect=responses):
+        def fake_generate_text(_cfg, *, user_prompt, **_kwargs):
+            if 'Now write only the section `## 卷末状态`' in user_prompt and 'Current partial text' not in user_prompt:
+                return '## 卷末状态\n- test\n\n## 本卷金句\n\n> "废物的好处是没人对你有期待'
+            if 'Continue the same text from where you stopped.' in user_prompt:
+                return '\n> 但我偏要让他们记住我的名字。"\n'
+            section_responses = {
+                '## 核心想法': '## 核心想法\n- test\n',
+                '## 主角成长弧线': '## 主角成长弧线\n- test\n',
+                '## 世界钩子': '## 世界钩子\n- test\n',
+                '## 世界概况': '## 世界概况\n- test\n',
+                '## 时代与地域': '## 时代与地域\n- test\n',
+                '## 社会结构': '## 社会结构\n- test\n',
+                '## 资源与生产': '## 资源与生产\n- test\n',
+                '## 力量体系': '## 力量体系\n- test\n',
+                '## 主要势力': '## 主要势力\n- test\n',
+                '## 核心矛盾': '## 核心矛盾\n- test\n',
+                '## 核心约束': '## 核心约束\n- test\n',
+                '## Opening': '## Opening\n- test\n',
+                '## Midpoint': '## Midpoint\n- test\n',
+                '## Finale': '## Finale\n- test\n',
+                '## Volume 01 Opening Conflict': '## Volume 01 Opening Conflict\n- test\n',
+                '## Volume 01 Midpoint Shift': '## Volume 01 Midpoint Shift\n- test\n',
+                '## Volume 01 Final Hook': '## Volume 01 Final Hook\n- test\n',
+                '## 本卷定位': '## 本卷定位\n- test\n',
+                '## 本卷主线目标': '## 本卷主线目标\n- test\n',
+                '## 核心冲突': '## 核心冲突\n- test\n',
+                '## 关键阶段': '## 关键阶段\n- test\n',
+                '## 卷一起点事件': '## 卷一起点事件\n- test\n',
+                '## 卷一中段变化': '## 卷一中段变化\n- test\n',
+                '## 卷一卷末钩子': '## 卷一卷末钩子\n- test\n',
+            }
+            for heading, response in section_responses.items():
+                if f'Now write only the section `{heading}`' in user_prompt:
+                    return response
+            if 'character:' in user_prompt or 'characters.yml' in user_prompt:
+                return 'character:\n  id: hero\n  name: 顾昭\n  role: protagonist\n  faction: 外门\n  goal: test\n  flaw: test\n  worldview: test\n  background: test\n  current_status: test\n  skills:\n    - test\n  resources:\n    - test\n  relations: []\n'
+            return 'cheats:\n  - id: martial-eye\n    owner: hero\n    name: 缺陷视界\n    source: test\n    type: insight\n    rules:\n      - test\n    cost: test\n    current_use: test\n'
+        with patch.object(cli, 'generate_text', side_effect=fake_generate_text):
             payload, llm_used, note = cli._generate_idea_outline(
                 paths,
                 cfg,

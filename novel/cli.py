@@ -97,6 +97,10 @@ def _build_parser() -> argparse.ArgumentParser:
     review_parser.add_argument("--focus", metavar="CHECKER")
     review_parser.set_defaults(func=_handle_review)
 
+    polish_txt_parser = subparsers.add_parser("polish-txt", help="Polish markdown chapters into plain txt files")
+    polish_txt_parser.add_argument("path", help="Project root or chapters directory")
+    polish_txt_parser.set_defaults(func=_handle_polish_txt)
+
     query_parser = subparsers.add_parser("query", help="Runtime query")
     query_parser.add_argument("question", help="Natural-language query")
     query_parser.add_argument("--top-k", type=int, default=10)
@@ -154,6 +158,90 @@ def _dump_yaml(path: Path, data: dict[str, Any]) -> None:
 
 def _read_text(path: Path) -> str:
     return path.read_text(encoding="utf-8") if path.exists() else ""
+
+
+def _strip_markdown_to_plain_text(text: str) -> str:
+    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    raw = re.sub(r"^```[^\n]*\n", "", raw, flags=re.MULTILINE)
+    raw = raw.replace("\n```", "\n")
+    lines: list[str] = []
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            lines.append("")
+            continue
+        stripped = re.sub(r"^#{1,6}\s*", "", stripped)
+        stripped = re.sub(r"^>\s*", "", stripped)
+        stripped = re.sub(r"^[-*+]\s+", "", stripped)
+        stripped = re.sub(r"^\d+\.\s+", "", stripped)
+        stripped = re.sub(r"`([^`]*)`", r"\1", stripped)
+        stripped = re.sub(r"\*\*([^*]+)\*\*", r"\1", stripped)
+        stripped = re.sub(r"\*([^*]+)\*", r"\1", stripped)
+        stripped = re.sub(r"!\[[^\]]*\]\([^)]+\)", "", stripped)
+        stripped = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", stripped)
+        lines.append(stripped)
+    text = "\n".join(lines)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip() + ("\n" if text.strip() else "")
+
+
+def _polish_text_to_txt(cfg: dict[str, Any], text: str) -> tuple[str, bool]:
+    plain = _strip_markdown_to_plain_text(text)
+    if not plain.strip() or not has_llm_backend(cfg):
+        return plain, False
+    llm_cfg = dict(cfg.get("llm", {}))
+    llm_cfg["timeout_seconds"] = min(max(45, int(llm_cfg.get("timeout_seconds", 180))), 90)
+    llm_cfg["retries"] = min(max(0, int(llm_cfg.get("retries", 2))), 1)
+    llm_cfg["max_tokens"] = min(max(1800, int(llm_cfg.get("max_tokens", 3200))), 2600)
+    polish_cfg = dict(cfg)
+    polish_cfg["llm"] = llm_cfg
+    polished = generate_text(
+        polish_cfg,
+        system_prompt=(
+            "You are a Chinese fiction copy editor. "
+            "Polish the text into clean Chinese plain text only. "
+            "Fix typos, wrong characters, malformed phrases, punctuation, and obvious awkward wording. "
+            "Preserve plot facts, order, paragraph structure, names, and meaning. "
+            "Do not add scenes, do not delete important content, do not output markdown."
+        ),
+        user_prompt=(
+            "Rewrite the following chapter as clean Chinese plain text for TXT export.\n"
+            "Rules:\n"
+            "1) Output plain text only.\n"
+            "2) Keep the chapter content and paragraph order unchanged.\n"
+            "3) Fix错字、假字、乱码、病句和重复啰嗦的小问题。\n"
+            "4) Remove markdown markers such as #, -, >, and code fences.\n\n"
+            f"Chapter source:\n{_truncate(plain, 8000)}"
+        ),
+        max_tokens=int(llm_cfg["max_tokens"]),
+        timeout_seconds=int(llm_cfg["timeout_seconds"]),
+    )
+    polished = _strip_markdown_to_plain_text(_strip_fenced_block(polished))
+    return polished or plain, True
+
+
+def _resolve_polish_txt_paths(target: Path) -> tuple[Path, Path, dict[str, Any]]:
+    resolved = target.resolve()
+    try:
+        project_paths = detect_project_root(resolved)
+        cfg = load_config(project_paths.config_file)
+        output_dir = project_paths.root / "chapters_txt"
+        return project_paths.chapters, output_dir, cfg
+    except Exception:
+        pass
+    if resolved.is_dir() and resolved.name.lower() == "chapters":
+        try:
+            project_paths = detect_project_root(resolved.parent)
+            cfg = load_config(project_paths.config_file)
+            output_dir = project_paths.root / "chapters_txt"
+            return resolved, output_dir, cfg
+        except Exception:
+            cfg = default_config()
+            return resolved, resolved.parent / "chapters_txt", cfg
+    if resolved.is_dir():
+        cfg = default_config()
+        return resolved, resolved.parent / "chapters_txt", cfg
+    raise RuntimeError(f"Path does not exist or is not a directory: {resolved}")
 
 
 def _default_state() -> dict[str, Any]:
@@ -662,6 +750,188 @@ def _clean_markdown_document(content: str, *, top_heading: str) -> str:
     return result
 
 
+def _count_markdown_heading_occurrences(content: str, headings: list[str]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    text = str(content or "")
+    for heading in headings:
+        counts[heading] = text.count(heading)
+    return counts
+
+
+def _digest_markdown_for_prompt(content: str, *, max_chars: int = 1200, lines_per_section: int = 3) -> str:
+    text = str(content or "").strip()
+    if not text:
+        return ""
+    kept: list[str] = []
+    current_section_lines = 0
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("#"):
+            kept.append(stripped)
+            current_section_lines = 0
+            continue
+        if current_section_lines >= lines_per_section:
+            continue
+        kept.append(stripped)
+        current_section_lines += 1
+    digest = "\n".join(kept).strip()
+    return _truncate(digest, max_chars)
+
+
+def _generate_markdown_section(
+    cfg: dict[str, Any],
+    *,
+    system_prompt: str,
+    base_user_prompt: str,
+    top_heading: str,
+    heading: str,
+    current_text: str,
+    max_tokens: int,
+    timeout_seconds: int,
+) -> str:
+    raw = _generate_text_block(
+        cfg,
+        system_prompt=system_prompt,
+        user_prompt=(
+            f"{base_user_prompt}\n\n"
+            f"Current assembled draft:\n{_digest_markdown_for_prompt(current_text, max_chars=1400, lines_per_section=2)}\n\n"
+            f"Now write only the section `{heading}` in Chinese markdown.\n"
+            f"Rules:\n"
+            f"1) Start with `{heading}` exactly.\n"
+            f"2) Do not include `{top_heading}`.\n"
+            f"3) Do not include any other sibling headings.\n"
+            f"4) Finish this section cleanly without trailing placeholders or incomplete sentences.\n"
+            "5) Keep this section compact and outline-level. Do not expand into long scene prose or dialogue.\n"
+        ),
+        max_tokens=max_tokens,
+        timeout_seconds=timeout_seconds,
+        output_format="markdown",
+    )
+    text = _strip_fenced_block(raw).strip()
+    if not text:
+        return ""
+    if top_heading in text:
+        lines = [line for line in text.splitlines() if line.strip() != top_heading]
+        text = "\n".join(lines).strip()
+    if heading not in text:
+        text = f"{heading}\n{text}".strip()
+    text = _repair_markdown_tail(
+        cfg,
+        system_prompt=system_prompt,
+        base_user_prompt=(
+            f"{base_user_prompt}\n\n"
+            f"Current assembled draft:\n{_digest_markdown_for_prompt(current_text, max_chars=1400, lines_per_section=2)}\n\n"
+            f"Now write only the section `{heading}` in Chinese markdown.\n"
+            "Rules:\n"
+            f"1) Start with `{heading}` exactly.\n"
+            f"2) Do not include `{top_heading}`.\n"
+            "3) Do not include any other sibling headings.\n"
+            "4) Finish this section cleanly without trailing placeholders or incomplete sentences.\n"
+        ),
+        current_text=text,
+        max_tokens=max(500, int(max_tokens * 0.5)),
+        timeout_seconds=timeout_seconds,
+    )
+    return text
+
+
+def _build_markdown_document_by_sections(
+    cfg: dict[str, Any],
+    *,
+    system_prompt: str,
+    base_user_prompt: str,
+    top_heading: str,
+    required_headings: list[str],
+    max_tokens: int,
+    timeout_seconds: int,
+) -> str:
+    sections: list[str] = []
+    assembled = top_heading
+    for heading in required_headings:
+        section = _generate_markdown_section(
+            cfg,
+            system_prompt=system_prompt,
+            base_user_prompt=base_user_prompt,
+            top_heading=top_heading,
+            heading=heading,
+            current_text=assembled,
+            max_tokens=max_tokens,
+            timeout_seconds=timeout_seconds,
+        )
+        if section:
+            sections.append(section.strip())
+            assembled = f"{top_heading}\n\n" + "\n\n".join(sections)
+    result = assembled.strip()
+    return _clean_markdown_document(result, top_heading=top_heading)
+
+
+def _generate_markdown_stage(
+    cfg: dict[str, Any],
+    *,
+    system_prompt: str,
+    user_prompt: str,
+    top_heading: str,
+    required_headings: list[str],
+    primary_max_tokens: int,
+    tail_max_tokens: int,
+    repair_max_tokens: int,
+    section_max_tokens: int,
+    timeout_seconds: int,
+    generation_mode: str = "bulk_first",
+) -> str:
+    text = ""
+    if generation_mode != "sectional":
+        text = _generate_text_block(
+            cfg,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            max_tokens=primary_max_tokens,
+            timeout_seconds=timeout_seconds,
+            output_format="markdown",
+        )
+        text = _clean_markdown_document(text, top_heading=top_heading)
+        text = _repair_markdown_tail(
+            cfg,
+            system_prompt=system_prompt,
+            base_user_prompt=user_prompt,
+            current_text=text,
+            max_tokens=tail_max_tokens,
+            timeout_seconds=timeout_seconds,
+        )
+        missing_headings = _missing_markdown_headings(text, required_headings)
+        if missing_headings:
+            text = _repair_markdown_sections(
+                cfg,
+                system_prompt=system_prompt,
+                base_user_prompt=user_prompt,
+                current_text=text,
+                missing_headings=missing_headings,
+                max_tokens=repair_max_tokens,
+                timeout_seconds=timeout_seconds,
+            )
+        text = _clean_markdown_document(text, top_heading=top_heading)
+        missing_headings = _missing_markdown_headings(text, required_headings)
+        duplicate_headings = any(count > 1 for count in _count_markdown_heading_occurrences(text, required_headings).values())
+        if not missing_headings and not duplicate_headings and not _looks_truncated_markdown(text):
+            return _clean_markdown_document(text, top_heading=top_heading)
+
+    rebuilt = _build_markdown_document_by_sections(
+        cfg,
+        system_prompt=system_prompt,
+        base_user_prompt=user_prompt,
+        top_heading=top_heading,
+        required_headings=required_headings,
+        max_tokens=section_max_tokens,
+        timeout_seconds=timeout_seconds,
+    )
+    if rebuilt.strip():
+        text = rebuilt
+    return _clean_markdown_document(text, top_heading=top_heading)
+
+
 def _repair_markdown_tail(
     cfg: dict[str, Any],
     *,
@@ -866,6 +1136,58 @@ def _find_volume_for_chapter(paths, chapter_no: int) -> tuple[int, dict[str, Any
                 vol = int(re.search(r"volume-(\d+)-chapters\.yml", fp.name).group(1))
                 return vol, chapter
     return 1, None
+
+
+def _planned_chapter_numbers(paths) -> list[int]:
+    numbers: list[int] = []
+    for fp in sorted(paths.outline.glob("volume-*-chapters.yml")):
+        data = _load_yaml(fp)
+        chapters = data.get("chapters", [])
+        if not isinstance(chapters, list):
+            continue
+        for item in chapters:
+            if not isinstance(item, dict):
+                continue
+            try:
+                chapter_no = int(item.get("chapter", -1))
+            except Exception:
+                continue
+            if chapter_no > 0 and chapter_no not in numbers:
+                numbers.append(chapter_no)
+    return sorted(numbers)
+
+
+def _missing_chapter_plan_message(paths, chapter_no: int) -> str:
+    planned = _planned_chapter_numbers(paths)
+    if not planned:
+        return (
+            f"chapter {chapter_no:04d} has not been planned yet. "
+            "No chapter plans exist. Run `novel plan stories 1 --overwrite --allow-fallback` "
+            "and then `novel plan chapters 1 --overwrite` first."
+        )
+    max_planned = max(planned)
+    planned_volumes: list[int] = []
+    for fp in sorted(paths.outline.glob("volume-*-chapters.yml")):
+        data = _load_yaml(fp)
+        chapters = data.get("chapters", [])
+        if isinstance(chapters, list) and chapters:
+            m = re.search(r"volume-(\d+)-chapters\.yml", fp.name)
+            if m:
+                planned_volumes.append(int(m.group(1)))
+    next_volume = (max(planned_volumes) + 1) if planned_volumes else 1
+    if chapter_no > max_planned:
+        return (
+            f"chapter {chapter_no:04d} has not been planned yet. "
+            f"Current plans only go up to chapter {max_planned:04d}. "
+            f"Continue planning first, for example: `novel plan stories {next_volume} --overwrite --allow-fallback` "
+            f"and `novel plan chapters {next_volume} --overwrite`."
+        )
+    return (
+        f"chapter {chapter_no:04d} is missing a usable chapter plan. "
+        "Please regenerate the relevant outline first with "
+        "`novel plan stories <volume> --overwrite --allow-fallback` and "
+        "`novel plan chapters <volume> --overwrite`."
+    )
 
 
 def _chapter_plan_file(paths, volume_no: int) -> Path:
@@ -2569,7 +2891,7 @@ def _generate_idea_outline(paths, cfg: dict[str, Any], *, idea: str, genre: str,
     if not has_llm_backend(cfg):
         return fallback, False, "LLM backend unavailable, used fallback outline template"
 
-    llm_cap = max(1200, int(cfg.get("llm", {}).get("max_tokens", 3200)))
+    llm_cap = max(2400, int(cfg.get("llm", {}).get("max_tokens", 3200)))
     timeout_cap = max(120, int(cfg.get("llm", {}).get("timeout_seconds", 180)))
     existing_cheats_yaml = yaml.safe_dump({"cheats": existing_cheats if isinstance(existing_cheats, list) else []}, allow_unicode=True, sort_keys=False)
     payload = {
@@ -2595,55 +2917,27 @@ def _generate_idea_outline(paths, cfg: dict[str, Any], *, idea: str, genre: str,
             "1) Each section must be concrete and directly useful for later planning.\n"
             "2) The 核心想法 section must not just restate the idea; it must sharpen the actual hook.\n"
             "3) The 世界钩子 section should explain what makes this world or setup addictive to read.\n"
+            "4) Keep each section compact: 2-4 bullets or 1 short paragraph plus 2-3 bullets.\n"
+            "5) Do not write volume-by-volume long summaries here.\n"
         )
         global_system_prompt = (
             "You are a Chinese web novel planning editor. "
             "Write Chinese markdown only, no code fences. "
             "Be concrete, specific, and useful for outlining. Avoid empty slogans."
         )
-        global_outline_text = _generate_text_block(
+        global_outline_text = _generate_markdown_stage(
             cfg,
             system_prompt=global_system_prompt,
             user_prompt=global_user_prompt,
-            max_tokens=min(llm_cap, 1400),
+            top_heading="# Global Outline",
+            required_headings=["## \u6838\u5fc3\u60f3\u6cd5", "## \u4e3b\u89d2\u6210\u957f\u5f27\u7ebf", "## \u4e16\u754c\u94a9\u5b50"],
+            primary_max_tokens=min(llm_cap, 2200),
+            tail_max_tokens=min(llm_cap, 1200),
+            repair_max_tokens=min(llm_cap, 1400),
+            section_max_tokens=min(llm_cap, 1200),
             timeout_seconds=timeout_cap,
-            output_format="markdown",
+            generation_mode="sectional",
         )
-        missing_global_headings = _missing_markdown_headings(
-            global_outline_text,
-            ["## \u6838\u5fc3\u60f3\u6cd5", "## \u4e3b\u89d2\u6210\u957f\u5f27\u7ebf", "## \u4e16\u754c\u94a9\u5b50"],
-        )
-        if missing_global_headings or _looks_truncated_markdown(global_outline_text):
-            global_outline_tail = _generate_text_block(
-                cfg,
-                system_prompt=global_system_prompt,
-                user_prompt=(
-                    f"{global_user_prompt}\n"
-                    f"Existing draft:\n{_truncate(global_outline_text, 2200)}\n\n"
-                    "Only write the missing or unfinished parts now.\n"
-                    "Do not repeat complete sections.\n"
-                ),
-                max_tokens=min(llm_cap, 700),
-                timeout_seconds=timeout_cap,
-                output_format="markdown",
-            )
-            if global_outline_tail.strip():
-                global_outline_text = (global_outline_text.rstrip() + "\n\n" + global_outline_tail.lstrip()).strip()
-            missing_global_headings = _missing_markdown_headings(
-                global_outline_text,
-                ["## \u6838\u5fc3\u60f3\u6cd5", "## \u4e3b\u89d2\u6210\u957f\u5f27\u7ebf", "## \u4e16\u754c\u94a9\u5b50"],
-            )
-        if missing_global_headings:
-            global_outline_text = _repair_markdown_sections(
-                cfg,
-                system_prompt=global_system_prompt,
-                base_user_prompt=global_user_prompt,
-                current_text=global_outline_text,
-                missing_headings=missing_global_headings,
-                max_tokens=min(llm_cap, 900),
-                timeout_seconds=timeout_cap,
-            )
-        global_outline_text = _clean_markdown_document(global_outline_text, top_heading="# Global Outline")
         if global_outline_text and global_outline_text.lstrip().startswith("#"):
             payload["global_outline"] = global_outline_text.rstrip() + "\n"
             success_sections.append("global")
@@ -2653,7 +2947,7 @@ def _generate_idea_outline(paths, cfg: dict[str, Any], *, idea: str, genre: str,
     try:
         world_user_prompt = (
             f"Idea: {idea}\nGenre hint: {genre or 'auto'}\nTone hint: {tone or 'auto'}\n\n"
-            f"Reference global outline:\n{_truncate(payload['global_outline'], 1600)}\n\n"
+            f"Reference global outline:\n{_digest_markdown_for_prompt(payload['global_outline'], max_chars=900, lines_per_section=2)}\n\n"
             f"Existing cheats YAML:\n{existing_cheats_yaml}\n\n"
             "Write the file world.md in Chinese markdown only.\n"
             "Required headings:\n"
@@ -2670,43 +2964,26 @@ def _generate_idea_outline(paths, cfg: dict[str, Any], *, idea: str, genre: str,
             "1) Use concrete nouns and systems, not generic placeholders.\n"
             "2) Make the world feel like this exact idea, not a reusable template.\n"
             "3) If a cheat or special advantage exists, explain how it fits into this world's rules and why it is dangerous or valuable.\n"
+            "4) Keep every section compact and outline-level: 2-4 bullets, no long essays.\n"
         )
         world_system_prompt = (
             "You are a Chinese web novel worldbuilding editor. "
             "Write Chinese markdown only, no code fences. "
             "The world must directly support conflict, progression, and Volume 01 action."
         )
-        world_text = _generate_text_block(
+        world_text = _generate_markdown_stage(
             cfg,
             system_prompt=world_system_prompt,
             user_prompt=world_user_prompt,
-            max_tokens=min(llm_cap, 2400),
+            top_heading="# World",
+            required_headings=["## 世界概况", "## 时代与地域", "## 社会结构", "## 资源与生产", "## 力量体系", "## 主要势力", "## 核心矛盾", "## 核心约束"],
+            primary_max_tokens=min(llm_cap, 4200),
+            tail_max_tokens=min(llm_cap, 1800),
+            repair_max_tokens=min(llm_cap, 2000),
+            section_max_tokens=min(llm_cap, 1400),
             timeout_seconds=timeout_cap,
-            output_format="markdown",
+            generation_mode="sectional",
         )
-        missing_world_headings = _missing_markdown_headings(
-            world_text,
-            ["## 世界概况", "## 时代与地域", "## 社会结构", "## 资源与生产", "## 力量体系", "## 主要势力", "## 核心矛盾", "## 核心约束"],
-        )
-        if missing_world_headings:
-            world_text = _repair_markdown_sections(
-                cfg,
-                system_prompt=world_system_prompt,
-                base_user_prompt=world_user_prompt,
-                current_text=world_text,
-                missing_headings=missing_world_headings,
-                max_tokens=min(llm_cap, 1200),
-                timeout_seconds=timeout_cap,
-            )
-        world_text = _repair_markdown_tail(
-            cfg,
-            system_prompt=world_system_prompt,
-            base_user_prompt=world_user_prompt,
-            current_text=world_text,
-            max_tokens=min(llm_cap, 1200),
-            timeout_seconds=timeout_cap,
-        )
-        world_text = _clean_markdown_document(world_text, top_heading="# World")
         if world_text and world_text.lstrip().startswith("#"):
             payload["world_md"] = world_text.rstrip() + "\n"
             success_sections.append("world")
@@ -2716,8 +2993,8 @@ def _generate_idea_outline(paths, cfg: dict[str, Any], *, idea: str, genre: str,
     try:
         plot_user_prompt = (
             f"Idea: {idea}\nGenre hint: {genre or 'auto'}\nTone hint: {tone or 'auto'}\n\n"
-            f"Reference global outline:\n{_truncate(payload['global_outline'], 1400)}\n\n"
-            f"Reference world:\n{_truncate(payload['world_md'], 2200)}\n\n"
+            f"Reference global outline:\n{_digest_markdown_for_prompt(payload['global_outline'], max_chars=800, lines_per_section=2)}\n\n"
+            f"Reference world:\n{_digest_markdown_for_prompt(payload['world_md'], max_chars=1100, lines_per_section=2)}\n\n"
             "Write the file plot_blueprint.md in Chinese markdown only.\n"
             "Required headings:\n"
             "# Plot Blueprint\n"
@@ -2731,35 +3008,26 @@ def _generate_idea_outline(paths, cfg: dict[str, Any], *, idea: str, genre: str,
             "1) Every section must describe a real event, pressure, turn, or payoff.\n"
             "2) Do not write abstract moral lessons.\n"
             "3) Volume 01 must feel like a web novel opening arc with momentum.\n"
+            "4) Keep each section short: 2-4 bullets or a very short paragraph. No dialogue, no scene-level prose.\n"
         )
         plot_system_prompt = (
             "You are a Chinese web novel structural editor. "
             "Write Chinese markdown only, no code fences. "
             "Focus on executable plot planning rather than theme essays."
         )
-        plot_text = _generate_text_block(
+        plot_text = _generate_markdown_stage(
             cfg,
             system_prompt=plot_system_prompt,
             user_prompt=plot_user_prompt,
-            max_tokens=min(llm_cap, 1700),
+            top_heading="# Plot Blueprint",
+            required_headings=["## Opening", "## Midpoint", "## Finale", "## Volume 01 Opening Conflict", "## Volume 01 Midpoint Shift", "## Volume 01 Final Hook"],
+            primary_max_tokens=min(llm_cap, 2800),
+            tail_max_tokens=min(llm_cap, 1400),
+            repair_max_tokens=min(llm_cap, 1600),
+            section_max_tokens=min(llm_cap, 1200),
             timeout_seconds=timeout_cap,
-            output_format="markdown",
+            generation_mode="sectional",
         )
-        missing_plot_headings = _missing_markdown_headings(
-            plot_text,
-            ["## Opening", "## Midpoint", "## Finale", "## Volume 01 Opening Conflict", "## Volume 01 Midpoint Shift", "## Volume 01 Final Hook"],
-        )
-        if missing_plot_headings:
-            plot_text = _repair_markdown_sections(
-                cfg,
-                system_prompt=plot_system_prompt,
-                base_user_prompt=plot_user_prompt,
-                current_text=plot_text,
-                missing_headings=missing_plot_headings,
-                max_tokens=min(llm_cap, 900),
-                timeout_seconds=timeout_cap,
-            )
-        plot_text = _clean_markdown_document(plot_text, top_heading="# Plot Blueprint")
         if plot_text and plot_text.lstrip().startswith("#"):
             payload["plot_blueprint_md"] = plot_text.rstrip() + "\n"
             success_sections.append("plot")
@@ -2769,9 +3037,9 @@ def _generate_idea_outline(paths, cfg: dict[str, Any], *, idea: str, genre: str,
     try:
         volume_user_prompt = (
             f"Idea: {idea}\nGenre hint: {genre or 'auto'}\nTone hint: {tone or 'auto'}\n\n"
-            f"Reference global outline:\n{_truncate(payload['global_outline'], 1200)}\n\n"
-            f"Reference world:\n{_truncate(payload['world_md'], 1800)}\n\n"
-            f"Reference plot blueprint:\n{_truncate(payload['plot_blueprint_md'], 1600)}\n\n"
+            f"Reference global outline:\n{_digest_markdown_for_prompt(payload['global_outline'], max_chars=700, lines_per_section=2)}\n\n"
+            f"Reference world:\n{_digest_markdown_for_prompt(payload['world_md'], max_chars=900, lines_per_section=2)}\n\n"
+            f"Reference plot blueprint:\n{_digest_markdown_for_prompt(payload['plot_blueprint_md'], max_chars=900, lines_per_section=2)}\n\n"
             "Write the file volume-01.md in Chinese markdown only.\n"
             "Required headings:\n"
             "# Volume 01\n"
@@ -2787,23 +3055,20 @@ def _generate_idea_outline(paths, cfg: dict[str, Any], *, idea: str, genre: str,
             "1) Make the opening arc specific to this idea.\n"
             "2) Avoid generic formulas like 'the protagonist faces pressure and grows'.\n"
             "3) 核心冲突 and 关键阶段 must be concrete enough to plan stories from.\n"
+            "4) Stay at outline level only. No dialogue, no full scene narration, no long quotations.\n"
+            "5) Each section should stay compact, usually 2-4 bullets.\n"
         )
         volume_system_prompt = (
             "You are a Chinese web novel volume planner. "
             "Write Chinese markdown only, no code fences. "
             "Volume 01 must be concrete enough to turn into story units immediately."
         )
-        volume_text = _generate_text_block(
+        volume_text = _generate_markdown_stage(
             cfg,
             system_prompt=volume_system_prompt,
             user_prompt=volume_user_prompt,
-            max_tokens=min(llm_cap, 1600),
-            timeout_seconds=timeout_cap,
-            output_format="markdown",
-        )
-        missing_volume_headings = _missing_markdown_headings(
-            volume_text,
-            [
+            top_heading="# Volume 01",
+            required_headings=[
                 "## 本卷定位",
                 "## 本卷主线目标",
                 "## 核心冲突",
@@ -2813,26 +3078,13 @@ def _generate_idea_outline(paths, cfg: dict[str, Any], *, idea: str, genre: str,
                 "## 卷一卷末钩子",
                 "## 卷末状态",
             ],
-        )
-        if missing_volume_headings:
-            volume_text = _repair_markdown_sections(
-                cfg,
-                system_prompt=volume_system_prompt,
-                base_user_prompt=volume_user_prompt,
-                current_text=volume_text,
-                missing_headings=missing_volume_headings,
-                max_tokens=min(llm_cap, 900),
-                timeout_seconds=timeout_cap,
-            )
-        volume_text = _repair_markdown_tail(
-            cfg,
-            system_prompt=volume_system_prompt,
-            base_user_prompt=volume_user_prompt,
-            current_text=volume_text,
-            max_tokens=min(llm_cap, 1100),
+            primary_max_tokens=min(llm_cap, 3200),
+            tail_max_tokens=min(llm_cap, 1600),
+            repair_max_tokens=min(llm_cap, 1800),
+            section_max_tokens=min(llm_cap, 1400),
             timeout_seconds=timeout_cap,
+            generation_mode="sectional",
         )
-        volume_text = _clean_markdown_document(volume_text, top_heading="# Volume 01")
         if volume_text and volume_text.lstrip().startswith("#"):
             payload["volume_01"] = volume_text.rstrip() + "\n"
             success_sections.append("volume")
@@ -4190,6 +4442,8 @@ def _handle_write(args: argparse.Namespace) -> int:
     for chapter_no in chapter_nos:
         try:
             volume_no, chapter_plan = _find_volume_for_chapter(paths, chapter_no)
+            if not isinstance(chapter_plan, dict):
+                raise RuntimeError(_missing_chapter_plan_message(paths, chapter_no))
             content, meta = _generate_chapter_content(paths, cfg, chapter_no, chapter_plan, fast=args.fast, minimal=args.minimal, no_rag=args.no_rag)
             if has_llm_backend(cfg) and (not meta.get("llm_used", False)) and (not args.no_rag):
                 retry_content, retry_meta = _generate_chapter_content(paths, cfg, chapter_no, chapter_plan, fast=args.fast, minimal=args.minimal, no_rag=True)
@@ -4349,6 +4603,36 @@ def _handle_review(args: argparse.Namespace) -> int:
         lines.append(f"| {chapter_no} | {score} | {note} |")
     out = _write_log(paths.logs / "review", "review", "\n".join(lines) + "\n")
     print(f"review report: {out}")
+    return 0
+
+
+def _handle_polish_txt(args: argparse.Namespace) -> int:
+    source_dir, output_dir, cfg = _resolve_polish_txt_paths(Path(args.path))
+    md_files = sorted(source_dir.glob("*.md"))
+    if not md_files:
+        print(f"polish-txt: no markdown chapters found in {source_dir}", file=sys.stderr)
+        return 1
+    output_dir.mkdir(parents=True, exist_ok=True)
+    written: list[str] = []
+    llm_used_any = False
+    total = len(md_files)
+    for index, md_file in enumerate(md_files, start=1):
+        print(f"polish-txt [{index}/{total}]: {md_file.name}")
+        source = _read_text(md_file)
+        try:
+            polished, llm_used = _polish_text_to_txt(cfg, source)
+        except Exception as exc:  # noqa: BLE001
+            polished = _strip_markdown_to_plain_text(source)
+            llm_used = False
+            print(f"polish-txt [{index}/{total}]: fallback to plain txt for {md_file.name} ({exc})")
+        llm_used_any = llm_used_any or llm_used
+        out_file = output_dir / f"{md_file.stem}.txt"
+        out_file.write_text(polished, encoding="utf-8")
+        written.append(out_file.name)
+    print(
+        f"polish-txt completed: source={source_dir} output={output_dir} "
+        f"files={len(written)} llm_used={llm_used_any}"
+    )
     return 0
 
 def _handle_query(args: argparse.Namespace) -> int:
