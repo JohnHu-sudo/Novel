@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "novel-cli-workflow"
+version = "0.1.0"
+description = "CLI workflow for planning and generating serialized fiction projects"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "PyYAML>=6.0",
+]
+
+[project.scripts]
+novel = "novel.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["novel*"]
