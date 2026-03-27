@@ -831,6 +831,398 @@ class PlanTests(CwdMixin, unittest.TestCase):
         self.assertFalse(meta['llm_used'])
         self.assertTrue(content.strip())
 
+    def test_write_does_not_persist_failed_completion_output(self):
+        paths = self._init_project('write-reject-truncated')
+        cfg = default_config()
+        cfg['llm']['base_url'] = 'https://example.com/v1'
+        cfg['llm']['model'] = 'demo-model'
+        save_config(paths.config_file, cfg)
+        cli._dump_yaml(
+            paths.outline / 'volume-01-chapters.yml',
+            {
+                'chapters': [
+                    {
+                        'chapter': 1,
+                        'title': '第一章',
+                        'story_unit_id': 'v01-s01',
+                        'goal': 'test',
+                        'summary': 'test',
+                        'done_when': 'test',
+                        'opening_state': 'test',
+                        'ending_state': 'test',
+                        'hook': 'test',
+                        'scenes': [{'id': 'c001-s1', 'purpose': 'test'}],
+                    }
+                ]
+            },
+        )
+
+        failed_meta = {
+            'llm_used': True,
+            'llm_continued': False,
+            'fallback_used': False,
+            'rag_used': True,
+            'completion': {
+                'passed': False,
+                'truncated': True,
+                'length_ok': False,
+                'done_when': {'ok': False},
+                'hook': {'ok': False},
+                'scene_coverage': {'covered': 0, 'total': 1},
+            },
+        }
+        better_meta = dict(failed_meta)
+        better_meta['rag_used'] = False
+
+        with patch.object(cli, '_generate_chapter_content', side_effect=[('# 第一章\n\n截断内容', failed_meta), ('# 第一章\n\n还是不完整', better_meta)]):
+            rc = cli._handle_write(argparse.Namespace(range='1', fast=False, minimal=False, dry_run=False, no_rag=False))
+
+        self.assertEqual(rc, 1)
+        self.assertFalse((paths.chapters / '第001章.md').exists())
+
+    def test_write_repairs_failed_completion_before_rejecting_chapter(self):
+        paths = self._init_project('write-repair-completion')
+        cfg = default_config()
+        cfg['llm']['base_url'] = 'https://example.com/v1'
+        cfg['llm']['model'] = 'demo-model'
+        save_config(paths.config_file, cfg)
+        cli._dump_yaml(
+            paths.outline / 'volume-01-chapters.yml',
+            {
+                'chapters': [
+                    {
+                        'chapter': 1,
+                        'title': 'chapter one',
+                        'story_unit_id': 'v01-s01',
+                        'goal': 'test',
+                        'summary': 'test',
+                        'done_when': 'test',
+                        'opening_state': 'test',
+                        'ending_state': 'test',
+                        'hook': 'test',
+                        'scenes': [{'id': 'c001-s1', 'purpose': 'test'}],
+                    }
+                ]
+            },
+        )
+
+        failed_meta = {
+            'llm_used': True,
+            'llm_continued': False,
+            'fallback_used': False,
+            'rag_used': True,
+            'completion': {
+                'passed': False,
+                'truncated': False,
+                'length_ok': True,
+                'actual_length': 1800,
+                'min_length': 1600,
+                'max_length': 2800,
+                'done_when': {'ok': False},
+                'hook': {'ok': False},
+                'scene_coverage': {'covered': 0, 'total': 1},
+            },
+        }
+        repaired_report = {
+            'passed': True,
+            'truncated': False,
+            'length_ok': True,
+            'actual_length': 2200,
+            'min_length': 1600,
+            'max_length': 2800,
+            'done_when': {'ok': True},
+            'hook': {'ok': True},
+            'scene_coverage': {'covered': 1, 'total': 1},
+        }
+
+        with (
+            patch.object(cli, '_generate_chapter_content', return_value=('# chapter one\n\nbody', failed_meta)),
+            patch.object(cli, '_repair_failed_chapter_completion', return_value=('# chapter one\n\nbody\n\nfixed ending', repaired_report)),
+        ):
+            rc = cli._handle_write(argparse.Namespace(range='1', fast=False, minimal=False, dry_run=False, no_rag=False, skip_existing=False))
+
+        self.assertEqual(rc, 0)
+        self.assertTrue((paths.chapters / cli._chapter_filename(1)).exists())
+
+    def test_write_skip_existing_keeps_generated_chapter_untouched(self):
+        paths = self._init_project('write-skip-existing')
+        cli._dump_yaml(
+            paths.outline / 'volume-01-chapters.yml',
+            {
+                'chapters': [
+                    {
+                        'chapter': 1,
+                        'title': '第一章',
+                        'story_unit_id': 'v01-s01',
+                        'goal': 'test',
+                        'summary': 'test',
+                        'done_when': 'test',
+                        'opening_state': 'test',
+                        'ending_state': 'test',
+                        'hook': 'test',
+                        'scenes': [{'id': 'c001-s1', 'purpose': 'test'}],
+                    }
+                ]
+            },
+        )
+        existing = '# 第一章\n\n已有正文。\n'
+        out_file = paths.chapters / '第001章.md'
+        out_file.write_text(existing, encoding='utf-8')
+
+        with patch.object(cli, '_generate_chapter_content', side_effect=AssertionError('should not regenerate existing chapter')):
+            rc = cli._handle_write(argparse.Namespace(range='1', fast=False, minimal=False, dry_run=False, no_rag=False, skip_existing=True))
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(out_file.read_text(encoding='utf-8'), existing)
+
+    def test_plan_chapters_rejects_incomplete_bulk_output_and_recovers_via_split(self):
+        paths = self._init_project('plan-chapters-split-recovery')
+        cfg = default_config()
+        cfg['llm']['base_url'] = 'https://example.com/v1'
+        cfg['llm']['model'] = 'demo-model'
+        save_config(paths.config_file, cfg)
+        cli._dump_yaml(
+            paths.outline / 'volume-01-stories.yml',
+            {
+                'stories': [
+                    {
+                        'id': 'v01-s01',
+                        'title': '受辱入局',
+                        'goal': '拿到第一条线索',
+                        'purpose': '把主角真正卷入局中',
+                        'conflicts': ['最弱标签压制'],
+                        'entry_state': '主角还没有立足点',
+                        'exit_state': '主角拿到第一条线索',
+                        'key_turn': '更大的势力浮出水面',
+                        'focus_characters': ['顾昭'],
+                        'estimate_chapters': '2-3',
+                    },
+                    {
+                        'id': 'v01-s02',
+                        'title': '第一次试探',
+                        'goal': '确认能力有效',
+                        'purpose': '让主角第一次主动试探',
+                        'conflicts': ['试探失败就会送命'],
+                        'entry_state': '主角有了线索但还不敢押上全部',
+                        'exit_state': '主角确认能力有效',
+                        'key_turn': '对手开始反查他',
+                        'focus_characters': ['顾昭'],
+                        'estimate_chapters': '2-3',
+                    },
+                ]
+            },
+        )
+
+        responses = [
+            'chapters:\n  - chapter: 1\n    title: 受辱入局·起手\n    story_unit_id: v01-s01\n    goal: test\n    strand: quest\n    summary: test\n    done_when: test\n    opening_state: test\n    ending_state: test\n    hook: test\n    focus_characters:\n      - 顾昭\n    focus_conflicts:\n      - 最弱标签压制\n    twist: test\n    target_words: 2600\n    style_notes: test\n    scenes:\n      - id: s01-01\n        purpose: test\n        must_happen:\n          - test\n        conflict: test\n        target_words: 700\n        end_state: test\n      - id: s01-02\n        purpose: test\n        must_happen:\n          - test\n        conflict: test\n        target_words: 900\n        end_state: test\n      - id: s01-03\n        purpose: test\n        must_happen:\n          - test\n        conflict: test\n        target_words: 1000\n        end_state: test\n',
+            'chapter:\n  chapter: 1\n  title: 受辱入局·起手\n  story_unit_id: v01-s01\n  goal: test\n  strand: quest\n  summary: test\n  done_when: test\n  opening_state: test\n  ending_state: test\n  hook: test\n  focus_characters:\n    - 顾昭\n  focus_conflicts:\n    - 最弱标签压制\n  twist: test\n  target_words: 2600\n  style_notes: test\n  scenes:\n    - id: s01-01\n      purpose: test\n      must_happen:\n        - test\n      conflict: test\n      target_words: 700\n      end_state: test\n    - id: s01-02\n      purpose: test\n      must_happen:\n        - test\n      conflict: test\n      target_words: 900\n      end_state: test\n    - id: s01-03\n      purpose: test\n      must_happen:\n        - test\n      conflict: test\n      target_words: 1000\n      end_state: test\n',
+            'chapter:\n  chapter: 2\n  title: 受辱入局·逼压\n  story_unit_id: v01-s01\n  goal: test\n  strand: quest\n  summary: test\n  done_when: test\n  opening_state: test\n  ending_state: test\n  hook: test\n  focus_characters:\n    - 顾昭\n  focus_conflicts:\n    - 最弱标签压制\n  twist: test\n  target_words: 2600\n  style_notes: test\n  scenes:\n    - id: s02-01\n      purpose: test\n      must_happen:\n        - test\n      conflict: test\n      target_words: 700\n      end_state: test\n    - id: s02-02\n      purpose: test\n      must_happen:\n        - test\n      conflict: test\n      target_words: 900\n      end_state: test\n    - id: s02-03\n      purpose: test\n      must_happen:\n        - test\n      conflict: test\n      target_words: 1000\n      end_state: test\n',
+            'chapter:\n  chapter: 3\n  title: 第一次试探·起手\n  story_unit_id: v01-s02\n  goal: test\n  strand: quest\n  summary: test\n  done_when: test\n  opening_state: test\n  ending_state: test\n  hook: test\n  focus_characters:\n    - 顾昭\n  focus_conflicts:\n    - 试探失败就会送命\n  twist: test\n  target_words: 2600\n  style_notes: test\n  scenes:\n    - id: s03-01\n      purpose: test\n      must_happen:\n        - test\n      conflict: test\n      target_words: 700\n      end_state: test\n    - id: s03-02\n      purpose: test\n      must_happen:\n        - test\n      conflict: test\n      target_words: 900\n      end_state: test\n    - id: s03-03\n      purpose: test\n      must_happen:\n        - test\n      conflict: test\n      target_words: 1000\n      end_state: test\n',
+            'chapter:\n  chapter: 4\n  title: 第一次试探·逼压\n  story_unit_id: v01-s02\n  goal: test\n  strand: quest\n  summary: test\n  done_when: test\n  opening_state: test\n  ending_state: test\n  hook: test\n  focus_characters:\n    - 顾昭\n  focus_conflicts:\n    - 试探失败就会送命\n  twist: test\n  target_words: 2600\n  style_notes: test\n  scenes:\n    - id: s04-01\n      purpose: test\n      must_happen:\n        - test\n      conflict: test\n      target_words: 700\n      end_state: test\n    - id: s04-02\n      purpose: test\n      must_happen:\n        - test\n      conflict: test\n      target_words: 900\n      end_state: test\n    - id: s04-03\n      purpose: test\n      must_happen:\n        - test\n      conflict: test\n      target_words: 1000\n      end_state: test\n',
+        ]
+        with patch.object(cli, 'generate_text', side_effect=responses):
+            rc = cli._handle_plan_chapters(argparse.Namespace(range='1', overwrite=True))
+
+        self.assertEqual(rc, 0)
+        chapters = cli._load_yaml(paths.outline / 'volume-01-chapters.yml').get('chapters', [])
+        self.assertEqual(len(chapters), 4)
+        self.assertEqual(chapters[0]['story_unit_id'], 'v01-s01')
+        self.assertEqual(chapters[1]['story_unit_id'], 'v01-s01')
+        self.assertEqual(chapters[2]['story_unit_id'], 'v01-s02')
+        self.assertEqual(chapters[3]['story_unit_id'], 'v01-s02')
+
+    def test_plan_chapters_keeps_volume_numbering_stable_when_chapter_files_exist(self):
+        paths = self._init_project('plan-chapters-stable-numbering')
+        cfg = default_config()
+        save_config(paths.config_file, cfg)
+        (paths.chapters / '第001章.md').write_text('# 第001章\n', encoding='utf-8')
+        (paths.chapters / '第002章.md').write_text('# 第002章\n', encoding='utf-8')
+        cli._dump_yaml(
+            paths.outline / 'volume-01-stories.yml',
+            {
+                'stories': [
+                    {
+                        'id': 'v01-s01',
+                        'title': '受辱入局',
+                        'goal': '拿到第一条线索',
+                        'purpose': '把主角真正卷入局中',
+                        'conflicts': ['最弱标签压制'],
+                        'entry_state': '主角还没有立足点',
+                        'exit_state': '主角拿到第一条线索',
+                        'key_turn': '更大的势力浮出水面',
+                        'focus_characters': ['顾昭'],
+                        'estimate_chapters': '2-3',
+                    }
+                ]
+            },
+        )
+
+        rc = cli._handle_plan_chapters(argparse.Namespace(range='1', overwrite=True))
+
+        self.assertEqual(rc, 0)
+        chapters = cli._load_yaml(paths.outline / 'volume-01-chapters.yml').get('chapters', [])
+        self.assertTrue(chapters)
+        self.assertEqual(chapters[0]['chapter'], 1)
+
+    def test_plan_chapters_repairs_invalid_generated_chapters_individually(self):
+        paths = self._init_project('plan-chapters-repair')
+        cfg = default_config()
+        cfg['llm']['base_url'] = 'https://example.com/v1'
+        cfg['llm']['model'] = 'demo-model'
+        save_config(paths.config_file, cfg)
+        cli._dump_yaml(
+            paths.outline / 'volume-01-stories.yml',
+            {
+                'stories': [
+                    {
+                        'id': 'v01-s01',
+                        'title': '起势',
+                        'goal': '建立前线秩序',
+                        'purpose': '完成初始布局',
+                        'conflicts': ['资源紧缺', '对手压制'],
+                        'entry_state': '主角刚接手烂摊子',
+                        'exit_state': '主角获得初步主动权',
+                        'key_turn': '对手提前出招',
+                        'focus_characters': ['林策'],
+                        'estimate_chapters': '2',
+                    }
+                ]
+            },
+        )
+
+        responses = [
+            'chapters:\n'
+            '  - chapter: 1\n'
+            '    title: 第一章\n'
+            '    story_unit_id: v01-s01\n'
+            '    goal: 建立前线秩序\n'
+            '    strand: quest\n'
+            '    summary: TODO\n'
+            '    done_when: 推进\n'
+            '    opening_state: 开局被动\n'
+            '    ending_state: 暂稳局面\n'
+            '    hook: TODO\n'
+            '    focus_characters:\n'
+            '      - 林策\n'
+            '    focus_conflicts:\n'
+            '      - 资源紧缺\n'
+            '    twist: 对手提前出招\n'
+            '    target_words: 2600\n'
+            '    style_notes: 稳扎稳打\n'
+            '    scenes:\n'
+            '      - id: s01\n'
+            '        purpose: TODO\n'
+            '        must_happen:\n'
+            '          - test\n'
+            '        conflict: 资源紧缺\n'
+            '        target_words: 700\n'
+            '        end_state: 暂时站稳\n',
+            'chapter:\n'
+            '  chapter: 1\n'
+            '  title: 第一章·接手残局\n'
+            '  story_unit_id: v01-s01\n'
+            '  goal: 主角接手前线并确认首要矛盾\n'
+            '  strand: quest\n'
+            '  summary: 林策接手前线烂摊子，先厘清人手、粮道和对手动作，确定第一步必须稳住营地秩序。\n'
+            '  done_when: 营地内部服从基本恢复，主角拿到第一份可执行的人手与物资清单。\n'
+            '  opening_state: 前线秩序混乱，林策尚未建立威信。\n'
+            '  ending_state: 林策取得最低限度的指挥权，但也暴露在对手视线里。\n'
+            '  hook: 对手趁夜切断一条补给线，逼林策立刻反应。\n'
+            '  focus_characters:\n'
+            '    - 林策\n'
+            '  focus_conflicts:\n'
+            '    - 资源紧缺\n'
+            '  twist: 原本中立的小头目突然倒向对手。\n'
+            '  target_words: 2600\n'
+            '  style_notes: 节奏扎实，突出执行细节与压力层层逼近。\n'
+            '  scenes:\n'
+            '    - id: c001-s1\n'
+            '      purpose: 林策进入营地后先辨认最危险的失控点。\n'
+            '      must_happen:\n'
+            '        - 盘清营地最乱的环节\n'
+            '      conflict: 众人不信任新来的指挥者。\n'
+            '      target_words: 800\n'
+            '      end_state: 林策锁定了最先要处理的人和事。\n'
+            '    - id: c001-s2\n'
+            '      purpose: 林策用一次果断处置建立最低限度威信。\n'
+            '      must_happen:\n'
+            '        - 处理闹事者\n'
+            '      conflict: 旧班底试探林策底线。\n'
+            '      target_words: 900\n'
+            '      end_state: 营地表面恢复秩序。\n'
+            '    - id: c001-s3\n'
+            '      purpose: 林策确认真正的外部压力来自补给线危机。\n'
+            '      must_happen:\n'
+            '        - 收到补给线告急消息\n'
+            '      conflict: 内部刚稳住，外部危机已到门前。\n'
+            '      target_words: 900\n'
+            '      end_state: 林策必须立刻转入下一章行动。\n',
+            'chapter:\n'
+            '  chapter: 2\n'
+            '  title: 第二章·补给线告急\n'
+            '  story_unit_id: v01-s01\n'
+            '  goal: 主角确认并处理第一轮外部打击\n'
+            '  strand: quest\n'
+            '  summary: 林策带人核查补给线断点，确认对手并非试探而是要逼前线自乱阵脚。\n'
+            '  done_when: 林策找出补给线问题来源，并定下反制顺序。\n'
+            '  opening_state: 营地秩序勉强稳定，但外部危机升级。\n'
+            '  ending_state: 林策准备展开主动反击。\n'
+            '  hook: 一名关键运粮人失踪，让局势更复杂。\n'
+            '  focus_characters:\n'
+            '    - 林策\n'
+            '  focus_conflicts:\n'
+            '    - 对手压制\n'
+            '  twist: 看似意外的断线其实有内应参与。\n'
+            '  target_words: 2600\n'
+            '  style_notes: 强调调查、判断与局势升级。\n'
+            '  scenes:\n'
+            '    - id: c002-s1\n'
+            '      purpose: 林策核查断掉的补给点位。\n'
+            '      must_happen:\n'
+            '        - 检查损失\n'
+            '      conflict: 线索零碎且真假难辨。\n'
+            '      target_words: 800\n'
+            '      end_state: 林策确认这不是普通事故。\n'
+            '    - id: c002-s2\n'
+            '      purpose: 林策逼问相关人，缩小怀疑范围。\n'
+            '      must_happen:\n'
+            '        - 审讯与比对口供\n'
+            '      conflict: 内部有人试图掩盖真相。\n'
+            '      target_words: 900\n'
+            '      end_state: 林策锁定可疑内应。\n'
+            '    - id: c002-s3\n'
+            '      purpose: 林策定下下一步反制顺序并留下悬念。\n'
+            '      must_happen:\n'
+            '        - 部署反击\n'
+            '      conflict: 时间太紧，必须边查边动。\n'
+            '      target_words: 900\n'
+            '      end_state: 反击即将展开。\n',
+        ]
+
+        with patch.object(cli, 'generate_text', side_effect=responses):
+            rc = cli._handle_plan_chapters(argparse.Namespace(range='1', overwrite=True))
+
+        self.assertEqual(rc, 0)
+        chapters = cli._load_yaml(paths.outline / 'volume-01-chapters.yml').get('chapters', [])
+        self.assertEqual(len(chapters), 2)
+        self.assertNotIn('TODO', chapters[0]['summary'])
+        self.assertGreaterEqual(len(chapters[0]['scenes']), 3)
+
+    def test_normalize_scene_items_pads_short_scene_list_to_three(self):
+        scenes = cli._normalize_scene_items(
+            [{'id': 'only-1', 'purpose': '先处理最直接的营地危机', 'must_happen': ['稳定局势'], 'conflict': '众人不服', 'target_words': 800, 'end_state': '勉强稳住'}],
+            chapter_no=1,
+            target_words=2400,
+            title='第一章',
+            summary='主角接手残局',
+            done_when='主角稳住营地秩序',
+            opening_state='局势混乱',
+            ending_state='初步站稳',
+            hook='外部敌人开始施压',
+        )
+        self.assertEqual(len(scenes), 3)
+        self.assertEqual(scenes[0]['id'], 'only-1')
+
 
 class ScriptTests(unittest.TestCase):
     def test_run_from_idea_script_contains_progress_steps(self):
@@ -838,6 +1230,830 @@ class ScriptTests(unittest.TestCase):
         self.assertIn('Step $Index/$Total', script)
         self.assertIn('Writing chapter $i/$ChapterCount', script)
         self.assertIn('plan idea', script)
+
+
+@unittest.skip('legacy step-based pipeline tests are replaced by command-batch pipeline tests')
+class PipelineTests(CwdMixin, unittest.TestCase):
+    def _init_project(self, name='pipeline-book'):
+        paths = init_project(self.tmp_path, name, force=True)
+        os.chdir(paths.root)
+        return paths
+
+    def test_pipeline_uses_high_max_tokens_for_agent_plan_and_records_completion(self):
+        paths = self._init_project('pipeline-planner')
+        cfg = default_config()
+        cfg['llm']['base_url'] = 'https://example.com/v1'
+        cfg['llm']['model'] = 'demo-model'
+        save_config(paths.config_file, cfg)
+
+        planner_calls = []
+
+        def fake_generate_text(_cfg, **kwargs):
+            planner_calls.append(kwargs)
+            return json.dumps(
+                {
+                    'summary': 'Agent will run the full layered pipeline with resumable checkpoints.',
+                    'volume_range': '1-2',
+                    'write_range': '1-3',
+                    'step_notes': {
+                        'plan_idea': 'Turn the idea into the initial outline.',
+                        'write': 'Generate the first three chapters.',
+                    },
+                },
+                ensure_ascii=False,
+            )
+
+        executed = []
+
+        def make_handler(step_id):
+            def _handler(_args):
+                executed.append(step_id)
+                return 0
+            return _handler
+
+        stdout = io.StringIO()
+        with (
+            patch.object(cli, 'generate_text', side_effect=fake_generate_text),
+            patch.object(cli, '_handle_config_check', side_effect=make_handler('config_check')),
+            patch.object(cli, '_handle_setting_build', side_effect=make_handler('setting_build')),
+            patch.object(cli, '_handle_validate_setting', side_effect=make_handler('validate_setting')),
+            patch.object(cli, '_handle_plan_idea', side_effect=make_handler('plan_idea')),
+            patch.object(cli, '_handle_plan_volumes', side_effect=make_handler('plan_volumes')),
+            patch.object(cli, '_handle_plan_stories', side_effect=make_handler('plan_stories')),
+            patch.object(cli, '_handle_plan_chapters', side_effect=make_handler('plan_chapters')),
+            patch.object(cli, '_handle_plan_backfill', side_effect=make_handler('plan_backfill')),
+            patch.object(cli, '_handle_validate_outline', side_effect=make_handler('validate_outline')),
+            patch.object(cli, '_handle_setting_sync', side_effect=make_handler('setting_sync')),
+            patch.object(cli, '_handle_rag_rebuild', side_effect=make_handler('rag_rebuild')),
+            patch.object(cli, '_handle_write', side_effect=make_handler('write')),
+            redirect_stdout(stdout),
+        ):
+            rc = cli._handle_pipeline(
+                argparse.Namespace(
+                    idea='A strategist builds a city-state through logistics instead of brute force.',
+                    genre='xianxia',
+                    tone='steady escalation',
+                    style='institutional growth',
+                    target_volumes=2,
+                    target_chapters=3,
+                    with_review=False,
+                    with_polish_txt=False,
+                    continue_writing=False,
+                    restart=False,
+                )
+            )
+
+        self.assertEqual(rc, 0)
+        self.assertTrue(planner_calls)
+        self.assertEqual(planner_calls[0]['max_tokens'], 65536)
+        self.assertIn('command: novel plan idea', stdout.getvalue())
+        self.assertIn('[pipeline] [1/', stdout.getvalue())
+        self.assertEqual(executed[0], 'config_check')
+        self.assertEqual(executed[-1], 'write')
+
+        state = json.loads((paths.runtime / 'pipeline_state.json').read_text(encoding='utf-8'))
+        self.assertEqual(state['status'], 'completed')
+        self.assertEqual(state['last_completed_step'], 'write')
+        self.assertTrue(all(step['status'] == 'completed' for step in state['steps']))
+
+    def test_pipeline_resume_skips_completed_steps(self):
+        paths = self._init_project('pipeline-resume')
+        state = {
+            'version': 1,
+            'status': 'failed',
+            'created_at': '2026-03-24T00:00:00+00:00',
+            'updated_at': '2026-03-24T00:00:00+00:00',
+            'inputs': {
+                'idea': 'Resume test idea',
+                'genre': 'xianxia',
+                'tone': 'grim',
+                'style': 'measured',
+                'target_volumes': 2,
+                'target_chapters': 3,
+                'with_review': False,
+                'with_polish_txt': False,
+                'continue_writing': False,
+            },
+            'planner_summary': 'Resume remaining steps only.',
+            'last_completed_step': 'validate_setting',
+            'steps': [
+                {'id': 'config_check', 'name': 'Config Check', 'command': 'novel config check', 'note': '', 'status': 'completed', 'error': ''},
+                {'id': 'setting_build', 'name': 'Setting Build', 'command': 'novel setting build', 'note': '', 'status': 'completed', 'error': ''},
+                {'id': 'validate_setting', 'name': 'Validate Setting', 'command': 'novel validate setting', 'note': '', 'status': 'completed', 'error': ''},
+                {'id': 'plan_idea', 'name': 'Plan Idea', 'command': 'novel plan idea --idea "Resume test idea" --target-volumes 2 --overwrite --genre "xianxia" --tone "grim"', 'note': '', 'status': 'failed', 'error': 'network timeout'},
+                {'id': 'plan_volumes', 'name': 'Plan Volumes', 'command': 'novel plan volumes 1-2 --overwrite', 'note': '', 'status': 'pending', 'error': ''},
+                {'id': 'plan_stories', 'name': 'Plan Stories', 'command': 'novel plan stories 1-2 --overwrite --allow-fallback', 'note': '', 'status': 'pending', 'error': ''},
+                {'id': 'plan_chapters', 'name': 'Plan Chapters', 'command': 'novel plan chapters 1-2 --overwrite', 'note': '', 'status': 'pending', 'error': ''},
+                {'id': 'plan_backfill', 'name': 'Plan Backfill', 'command': 'novel plan backfill 1-2 --overwrite', 'note': '', 'status': 'pending', 'error': ''},
+                {'id': 'validate_outline', 'name': 'Validate Outline', 'command': 'novel validate outline', 'note': '', 'status': 'pending', 'error': ''},
+                {'id': 'setting_sync', 'name': 'Setting Sync', 'command': 'novel setting sync', 'note': '', 'status': 'pending', 'error': ''},
+                {'id': 'rag_rebuild', 'name': 'RAG Rebuild', 'command': 'novel rag rebuild all', 'note': '', 'status': 'pending', 'error': ''},
+                {'id': 'write', 'name': 'Write Chapters', 'command': 'novel write 1-3', 'note': '', 'status': 'pending', 'error': ''},
+            ],
+        }
+        (paths.runtime / 'pipeline_state.json').write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding='utf-8')
+
+        executed = []
+
+        def make_handler(step_id):
+            def _handler(_args):
+                executed.append(step_id)
+                return 0
+            return _handler
+
+        stdout = io.StringIO()
+        with (
+            patch.object(cli, '_handle_plan_idea', side_effect=make_handler('plan_idea')),
+            patch.object(cli, '_handle_plan_volumes', side_effect=make_handler('plan_volumes')),
+            patch.object(cli, '_handle_plan_stories', side_effect=make_handler('plan_stories')),
+            patch.object(cli, '_handle_plan_chapters', side_effect=make_handler('plan_chapters')),
+            patch.object(cli, '_handle_plan_backfill', side_effect=make_handler('plan_backfill')),
+            patch.object(cli, '_handle_validate_outline', side_effect=make_handler('validate_outline')),
+            patch.object(cli, '_handle_setting_sync', side_effect=make_handler('setting_sync')),
+            patch.object(cli, '_handle_rag_rebuild', side_effect=make_handler('rag_rebuild')),
+            patch.object(cli, '_handle_write', side_effect=make_handler('write')),
+            redirect_stdout(stdout),
+        ):
+            rc = cli._handle_pipeline(
+                argparse.Namespace(
+                    idea='Resume test idea',
+                    genre='xianxia',
+                    tone='grim',
+                    style='measured',
+                    target_volumes=2,
+                    target_chapters=3,
+                    with_review=False,
+                    with_polish_txt=False,
+                    continue_writing=False,
+                    restart=False,
+                )
+            )
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            executed,
+            ['plan_idea', 'plan_volumes', 'plan_stories', 'plan_chapters', 'plan_backfill', 'validate_outline', 'setting_sync', 'rag_rebuild', 'write'],
+        )
+        self.assertIn('resume from saved state', stdout.getvalue())
+        self.assertNotIn('novel config check', stdout.getvalue())
+
+        saved = json.loads((paths.runtime / 'pipeline_state.json').read_text(encoding='utf-8'))
+        self.assertEqual(saved['status'], 'completed')
+        self.assertTrue(all(step['status'] == 'completed' for step in saved['steps']))
+
+    def test_pipeline_continue_writing_builds_memory_and_starts_from_next_missing_step(self):
+        paths = self._init_project('pipeline-continue')
+        cfg = default_config()
+        cfg['llm']['base_url'] = 'https://example.com/v1'
+        cfg['llm']['model'] = 'demo-model'
+        save_config(paths.config_file, cfg)
+
+        (paths.setting / 'world.md').write_text('# World\n\nA disciplined frontier realm with sect politics, logistics pressure, and frontier expansion.\n', encoding='utf-8')
+        (paths.setting / 'plot_blueprint.md').write_text('# Plot Blueprint\n\n## Opening\n\nBuild the first base and stabilize grain routes before the first winter crisis.\n', encoding='utf-8')
+        (paths.setting / 'characters.yml').write_text('characters:\n  - id: hero\n    name: 林策\n    goal: 稳住边地粮道并建立新秩序\n    flaw: 过于克制不愿求援\n', encoding='utf-8')
+        (paths.setting / 'cheats.yml').write_text('cheats:\n  - id: ledger\n    name: 天工账册\n    source: 祖传异宝\n    limit: 只能看见资源流动不能直接改写现实\n', encoding='utf-8')
+        (paths.outline / 'global-outline.md').write_text('# Global Outline\n\nThe protagonist turns scattered refugees and miners into a functioning frontier city-state.\n', encoding='utf-8')
+        (paths.outline / 'volume-01.md').write_text('# Volume 01\n\nThe first volume focuses on opening supply lines, recruiting allies, and surviving the first siege.\n', encoding='utf-8')
+        cli._dump_yaml(paths.outline / 'volume-01-stories.yml', {'stories': [{'id': 'v01-s01', 'title': '起势', 'goal': '稳定前线秩序'}]})
+        cli._dump_yaml(
+            paths.outline / 'volume-01-chapters.yml',
+            {
+                'chapters': [
+                    {
+                        'chapter': 1,
+                        'title': '第一章',
+                        'story_unit_id': 'v01-s01',
+                        'summary': 'ok',
+                        'done_when': 'ok',
+                        'opening_state': 'ok',
+                        'ending_state': 'ok',
+                        'hook': 'ok',
+                        'scenes': [{'id': 's01', 'purpose': 'ok'}],
+                    },
+                    {
+                        'chapter': 2,
+                        'title': '第二章',
+                        'story_unit_id': 'v01-s01',
+                        'summary': 'ok',
+                        'done_when': 'ok',
+                        'opening_state': 'ok',
+                        'ending_state': 'ok',
+                        'hook': 'ok',
+                        'scenes': [{'id': 's02', 'purpose': 'ok'}],
+                    },
+                ]
+            },
+        )
+        (paths.chapters / '第001章.md').write_text('# 第一章\n\n已写完。\n', encoding='utf-8')
+        (paths.chapters / '第002章.md').write_text('# 第二章\n\n已写完。\n', encoding='utf-8')
+
+        summary_calls = []
+
+        def fake_generate_text(_cfg, **kwargs):
+            prompt = kwargs.get('user_prompt', '')
+            if prompt.startswith('Document path:'):
+                summary_calls.append(prompt)
+                doc_line = prompt.splitlines()[0]
+                return f'摘要: {doc_line}'
+            return json.dumps(
+                {
+                    'summary': 'Continue from the current project state and only write the missing chapter.',
+                    'volume_range': '1',
+                    'write_range': '3',
+                    'step_notes': {'write': 'Only chapter 3 still needs generation.'},
+                },
+                ensure_ascii=False,
+            )
+
+        executed = []
+
+        def make_handler(step_id):
+            def _handler(_args):
+                executed.append((step_id, _args))
+                return 0
+            return _handler
+
+        stdout = io.StringIO()
+        with (
+            patch.object(cli, 'generate_text', side_effect=fake_generate_text),
+            patch.object(cli, '_handle_setting_build', side_effect=AssertionError('setting_build should be skipped in continue mode')),
+            patch.object(cli, '_handle_plan_idea', side_effect=AssertionError('plan_idea should be skipped in continue mode')),
+            patch.object(cli, '_handle_plan_volumes', side_effect=AssertionError('plan_volumes should be skipped in continue mode')),
+            patch.object(cli, '_handle_plan_stories', side_effect=AssertionError('plan_stories should be skipped in continue mode')),
+            patch.object(cli, '_handle_plan_chapters', side_effect=AssertionError('plan_chapters should be skipped in continue mode')),
+            patch.object(cli, '_handle_plan_backfill', side_effect=AssertionError('plan_backfill should be skipped in continue mode')),
+            patch.object(cli, '_handle_config_check', side_effect=make_handler('config_check')),
+            patch.object(cli, '_handle_validate_setting', side_effect=make_handler('validate_setting')),
+            patch.object(cli, '_handle_validate_outline', side_effect=make_handler('validate_outline')),
+            patch.object(cli, '_handle_setting_sync', side_effect=make_handler('setting_sync')),
+            patch.object(cli, '_handle_rag_rebuild', side_effect=make_handler('rag_rebuild')),
+            patch.object(cli, '_handle_write', side_effect=make_handler('write')),
+            redirect_stdout(stdout),
+        ):
+            rc = cli._handle_pipeline(
+                argparse.Namespace(
+                    idea='',
+                    genre='',
+                    tone='',
+                    style='',
+                    target_volumes=None,
+                    target_chapters=None,
+                    with_review=False,
+                    with_polish_txt=False,
+                    continue_writing=True,
+                    restart=True,
+                )
+            )
+
+        self.assertEqual(rc, 0)
+        self.assertGreaterEqual(len(summary_calls), 6)
+        self.assertEqual([step_id for step_id, _ in executed], ['config_check', 'validate_setting', 'validate_outline', 'setting_sync', 'rag_rebuild', 'write'])
+        self.assertEqual(executed[-1][1].range, '3')
+        self.assertIn('[pipeline-memory]', stdout.getvalue())
+
+        saved = json.loads((paths.runtime / 'pipeline_state.json').read_text(encoding='utf-8'))
+        self.assertIn('project_memory', saved)
+        self.assertEqual(saved['project_memory']['snapshot']['existing_chapter_max'], 2)
+        self.assertTrue(any(step['id'] == 'plan_idea' and step['status'] == 'completed' for step in saved['steps']))
+
+
+class PipelineCommandLoopTests(CwdMixin, unittest.TestCase):
+    def _init_project(self, name='pipeline-loop-book'):
+        paths = init_project(self.tmp_path, name, force=True)
+        os.chdir(paths.root)
+        return paths
+
+    def test_pipeline_uses_high_max_tokens_for_command_batches_and_records_completion(self):
+        paths = self._init_project('pipeline-planner')
+        cfg = default_config()
+        cfg['llm']['base_url'] = 'https://example.com/v1'
+        cfg['llm']['model'] = 'demo-model'
+        cfg['project']['autopilot']['target_words'] = 1
+        save_config(paths.config_file, cfg)
+
+        planner_calls = []
+        executed = []
+
+        def fake_generate_text(_cfg, **kwargs):
+            user_prompt = kwargs.get('user_prompt', '')
+            if user_prompt.startswith('Document path:'):
+                return 'memory summary'
+            planner_calls.append(kwargs)
+            return json.dumps(
+                {
+                    'summary': 'Run the next CLI commands to prepare and write the first chapter.',
+                    'done': False,
+                    'commands': [
+                        'novel config check',
+                        'novel validate setting',
+                        'novel validate outline',
+                        'novel setting sync',
+                        'novel rag rebuild all',
+                        'novel write 1',
+                    ],
+                },
+                ensure_ascii=False,
+            )
+
+        def make_handler(step_id):
+            def _handler(_args):
+                executed.append(step_id)
+                return 0
+            return _handler
+
+        def write_handler(_args):
+            executed.append('write')
+            (paths.chapters / cli._chapter_filename(1)).write_text('# Chapter 001\n\ncomplete text\n', encoding='utf-8')
+            return 0
+
+        stdout = io.StringIO()
+        with (
+            patch.object(cli, 'generate_text', side_effect=fake_generate_text),
+            patch.object(cli, '_handle_config_check', side_effect=make_handler('config_check')),
+            patch.object(cli, '_handle_validate_setting', side_effect=make_handler('validate_setting')),
+            patch.object(cli, '_handle_validate_outline', side_effect=make_handler('validate_outline')),
+            patch.object(cli, '_handle_setting_sync', side_effect=make_handler('setting_sync')),
+            patch.object(cli, '_handle_rag_rebuild', side_effect=make_handler('rag_rebuild')),
+            patch.object(cli, '_handle_write', side_effect=write_handler),
+            redirect_stdout(stdout),
+        ):
+            rc = cli._handle_pipeline(
+                argparse.Namespace(
+                    idea='A builder turns a frontier outpost into a disciplined city-state.',
+                    genre='xianxia',
+                    tone='steady escalation',
+                    style='institutional growth',
+                    target_volumes=1,
+                    target_chapters=1,
+                    with_review=False,
+                    with_polish_txt=False,
+                    continue_writing=False,
+                    restart=False,
+                )
+            )
+
+        self.assertEqual(rc, 0)
+        self.assertTrue(planner_calls)
+        self.assertEqual(planner_calls[0]['max_tokens'], 65536)
+        self.assertIn('command: novel write 1', stdout.getvalue())
+        self.assertIn('[pipeline] [1/', stdout.getvalue())
+        self.assertEqual(executed, ['config_check', 'validate_setting', 'validate_outline', 'setting_sync', 'rag_rebuild', 'write'])
+
+        state = json.loads((paths.runtime / 'pipeline_state.json').read_text(encoding='utf-8'))
+        self.assertEqual(state['status'], 'completed')
+        self.assertEqual(state['agent_round'], 1)
+        self.assertEqual(state['last_completed_command'], 'novel write 1')
+        self.assertEqual([item['status'] for item in state['command_batches']], ['completed'])
+        self.assertEqual(len(state['command_history']), 6)
+
+    def test_pipeline_regenerates_invalid_command_batch_once(self):
+        paths = self._init_project('pipeline-regenerate')
+        cfg = default_config()
+        cfg['llm']['base_url'] = 'https://example.com/v1'
+        cfg['llm']['model'] = 'demo-model'
+        cfg['project']['autopilot']['target_words'] = 1
+        save_config(paths.config_file, cfg)
+
+        planner_calls = []
+
+        def fake_generate_text(_cfg, **kwargs):
+            user_prompt = kwargs.get('user_prompt', '')
+            if user_prompt.startswith('Document path:'):
+                return 'memory summary'
+            if 'CLI catalog:' not in user_prompt:
+                return json.dumps(
+                    {
+                        'summary': 'initial planner summary',
+                        'volume_range': '1',
+                        'write_range': '1',
+                        'step_notes': {},
+                    },
+                    ensure_ascii=False,
+                )
+            planner_calls.append(kwargs)
+            if len(planner_calls) == 1:
+                return json.dumps(
+                    {
+                        'summary': 'bad batch',
+                        'done': False,
+                        'commands': ['novel pipeline --continue-writing'],
+                    },
+                    ensure_ascii=False,
+                )
+            return json.dumps(
+                {
+                    'summary': 'good batch',
+                    'done': False,
+                    'commands': ['novel write 1'],
+                },
+                ensure_ascii=False,
+            )
+
+        def write_handler(_args):
+            (paths.chapters / cli._chapter_filename(1)).write_text('# Chapter 001\n\nready\n', encoding='utf-8')
+            return 0
+
+        stdout = io.StringIO()
+        with (
+            patch.object(cli, 'generate_text', side_effect=fake_generate_text),
+            patch.object(cli, '_handle_write', side_effect=write_handler),
+            redirect_stdout(stdout),
+        ):
+            rc = cli._handle_pipeline(
+                argparse.Namespace(
+                    idea='A clerk turns tax ledgers into a path for cultivation.',
+                    genre='xianxia',
+                    tone='cold strategy',
+                    style='resource management',
+                    target_volumes=1,
+                    target_chapters=1,
+                    with_review=False,
+                    with_polish_txt=False,
+                    continue_writing=False,
+                    restart=False,
+                )
+            )
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(planner_calls), 2)
+        self.assertIn('regenerated command batch after validation error', stdout.getvalue())
+
+        state = json.loads((paths.runtime / 'pipeline_state.json').read_text(encoding='utf-8'))
+        self.assertEqual([item['status'] for item in state['command_batches']], ['invalid', 'completed'])
+        self.assertEqual(state['last_completed_command'], 'novel write 1')
+
+    def test_pipeline_continue_writing_reads_state_builds_memory_and_only_writes_missing_chapter(self):
+        paths = self._init_project('pipeline-continue')
+        cfg = default_config()
+        cfg['llm']['base_url'] = 'https://example.com/v1'
+        cfg['llm']['model'] = 'demo-model'
+        cfg['project']['autopilot']['target_words'] = 1
+        save_config(paths.config_file, cfg)
+
+        (paths.setting / 'world.md').write_text('# World\n\nA strict frontier state built on transport, grain, and walls.\n', encoding='utf-8')
+        (paths.setting / 'plot_blueprint.md').write_text('# Plot Blueprint\n\nStabilize the frontier before the first siege.\n', encoding='utf-8')
+        (paths.setting / 'characters.yml').write_text('characters:\n  - id: hero\n    name: Lin He\n', encoding='utf-8')
+        (paths.setting / 'cheats.yml').write_text('cheats:\n  - id: ledger\n    name: Ledger Sight\n', encoding='utf-8')
+        (paths.outline / 'global-outline.md').write_text('# Global Outline\n\nA planner forges a frontier polity.\n', encoding='utf-8')
+        (paths.outline / 'volume-01.md').write_text('# Volume 01\n\nFounding the base.\n', encoding='utf-8')
+        cli._dump_yaml(paths.outline / 'volume-01-stories.yml', {'stories': [{'id': 'v01-s01', 'title': 'Open the route', 'goal': 'Secure supply lines'}]})
+        cli._dump_yaml(
+            paths.outline / 'volume-01-chapters.yml',
+            {
+                'chapters': [
+                    {'chapter': 1, 'title': 'Arrival', 'story_unit_id': 'v01-s01', 'summary': 'ok', 'done_when': 'ok', 'opening_state': 'ok', 'ending_state': 'ok', 'hook': 'ok', 'scenes': [{'id': 's1', 'purpose': 'ok'}, {'id': 's2', 'purpose': 'ok'}, {'id': 's3', 'purpose': 'ok'}]},
+                    {'chapter': 2, 'title': 'Survey', 'story_unit_id': 'v01-s01', 'summary': 'ok', 'done_when': 'ok', 'opening_state': 'ok', 'ending_state': 'ok', 'hook': 'ok', 'scenes': [{'id': 's1', 'purpose': 'ok'}, {'id': 's2', 'purpose': 'ok'}, {'id': 's3', 'purpose': 'ok'}]},
+                    {'chapter': 3, 'title': 'First Stores', 'story_unit_id': 'v01-s01', 'summary': 'ok', 'done_when': 'ok', 'opening_state': 'ok', 'ending_state': 'ok', 'hook': 'ok', 'scenes': [{'id': 's1', 'purpose': 'ok'}, {'id': 's2', 'purpose': 'ok'}, {'id': 's3', 'purpose': 'ok'}]},
+                ]
+            },
+        )
+        chapter1 = paths.chapters / cli._chapter_filename(1)
+        chapter2 = paths.chapters / cli._chapter_filename(2)
+        chapter1.write_text('# Chapter 001\n\nexisting one\n', encoding='utf-8')
+        chapter2.write_text('# Chapter 002\n\nexisting two\n', encoding='utf-8')
+
+        state = {
+            'version': 2,
+            'status': 'failed',
+            'created_at': '2026-03-24T00:00:00+00:00',
+            'updated_at': '2026-03-24T00:00:00+00:00',
+            'inputs': {
+                'idea': 'Continue from the current project state.',
+                'genre': '',
+                'tone': '',
+                'style': '',
+                'target_volumes': 1,
+                'target_chapters': 3,
+                'with_review': False,
+                'with_polish_txt': False,
+                'continue_writing': True,
+            },
+            'planner_summary': 'Resume after a failed write command.',
+            'agent_round': 1,
+            'last_completed_command': 'novel rag rebuild all',
+            'last_failed_command': 'novel write 3',
+            'command_batches': [{'round': 1, 'status': 'failed', 'summary': 'previous batch', 'commands': ['novel write 3'], 'error': 'network timeout'}],
+            'command_history': [{'round': 1, 'index': 1, 'command': 'novel write 3', 'status': 'failed', 'error': 'network timeout', 'rc': 1}],
+        }
+        (paths.runtime / 'pipeline_state.json').write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding='utf-8')
+
+        summary_calls = []
+        executed = []
+
+        def fake_generate_text(_cfg, **kwargs):
+            prompt = kwargs.get('user_prompt', '')
+            if prompt.startswith('Document path:'):
+                summary_calls.append(prompt)
+                return 'document memory'
+            self.assertIn('novel write 3', prompt)
+            return json.dumps(
+                {
+                    'summary': 'Resume from state and only write the missing chapter.',
+                    'done': False,
+                    'commands': [
+                        'novel validate setting',
+                        'novel validate outline',
+                        'novel setting sync',
+                        'novel rag rebuild all',
+                        'novel write 3',
+                    ],
+                },
+                ensure_ascii=False,
+            )
+
+        def make_handler(step_id):
+            def _handler(_args):
+                executed.append((step_id, _args))
+                return 0
+            return _handler
+
+        def write_handler(_args):
+            executed.append(('write', _args))
+            self.assertTrue(_args.skip_existing)
+            self.assertEqual(_args.range, '3')
+            (paths.chapters / cli._chapter_filename(3)).write_text('# Chapter 003\n\nfresh text\n', encoding='utf-8')
+            return 0
+
+        stdout = io.StringIO()
+        with (
+            patch.object(cli, 'generate_text', side_effect=fake_generate_text),
+            patch.object(cli, '_handle_validate_setting', side_effect=make_handler('validate_setting')),
+            patch.object(cli, '_handle_validate_outline', side_effect=make_handler('validate_outline')),
+            patch.object(cli, '_handle_setting_sync', side_effect=make_handler('setting_sync')),
+            patch.object(cli, '_handle_rag_rebuild', side_effect=make_handler('rag_rebuild')),
+            patch.object(cli, '_handle_write', side_effect=write_handler),
+            redirect_stdout(stdout),
+        ):
+            rc = cli._handle_pipeline(
+                argparse.Namespace(
+                    idea='',
+                    genre='',
+                    tone='',
+                    style='',
+                    target_volumes=None,
+                    target_chapters=None,
+                    with_review=False,
+                    with_polish_txt=False,
+                    continue_writing=True,
+                    restart=False,
+                )
+            )
+
+        self.assertEqual(rc, 0)
+        self.assertGreaterEqual(len(summary_calls), 6)
+        self.assertEqual([step_id for step_id, _ in executed], ['validate_setting', 'validate_outline', 'setting_sync', 'rag_rebuild', 'write'])
+        self.assertIn('[pipeline-memory]', stdout.getvalue())
+        self.assertTrue('[pipeline] new run initialized' in stdout.getvalue() or 'resume from saved state' in stdout.getvalue())
+        self.assertEqual(chapter1.read_text(encoding='utf-8'), '# Chapter 001\n\nexisting one\n')
+        self.assertEqual(chapter2.read_text(encoding='utf-8'), '# Chapter 002\n\nexisting two\n')
+
+        saved = json.loads((paths.runtime / 'pipeline_state.json').read_text(encoding='utf-8'))
+        self.assertEqual(saved['status'], 'completed')
+        self.assertIn('project_memory', saved)
+        self.assertEqual(saved['project_memory']['snapshot']['existing_chapter_max'], 3)
+        self.assertEqual(saved['last_completed_command'], 'novel write 3')
+
+
+class CompletionValidationTests(unittest.TestCase):
+    def test_contains_enough_terms_accepts_fuzzy_overlap_for_long_chinese_requirement(self):
+        ok, hits = cli._contains_enough_terms(
+            '他终于稳住营地局势，拿下落脚地，还看见了后面更大的麻烦。',
+            '主角最终拿下第一块落脚地，并意识到后续还有更大麻烦',
+            min_hits=1,
+        )
+        self.assertTrue(ok)
+        self.assertTrue(hits)
+
+    def test_validate_chapter_completion_allows_scene_purpose_and_end_state_fallback(self):
+        report = cli._validate_chapter_completion(
+            '# 第001章\n\n他稳住了局面，拿下落脚地，最后发现后续还有更大的麻烦。',
+            {
+                'done_when': '拿下第一块落脚地',
+                'hook': '后续还有更大麻烦',
+                'scenes': [
+                    {'id': 'c001-s1', 'purpose': '稳住局面', 'must_happen': ['抽象计划节点甲'], 'end_state': '拿下落脚地'},
+                    {'id': 'c001-s2', 'purpose': '发现新危机', 'must_happen': ['抽象计划节点乙'], 'end_state': '后续还有更大麻烦'},
+                ],
+            },
+            target_words=800,
+        )
+        self.assertTrue(report['done_when']['ok'])
+        self.assertTrue(report['hook']['ok'])
+        self.assertEqual(report['scene_coverage']['covered'], 2)
+
+    def test_validate_chapter_completion_accepts_hook_from_larger_tail_window(self):
+        body = '# 第006章\n\n' + ('铺垫' * 500) + '最后他意识到后面还有更大的麻烦，真正的敌人还没出手。' + ('收束' * 120)
+        report = cli._validate_chapter_completion(
+            body,
+            {
+                'done_when': '真正站稳脚跟',
+                'ending_state': '真正站稳脚跟',
+                'hook': '后面还有更大的麻烦',
+                'scenes': [
+                    {'id': 'c006-s1', 'purpose': '站稳脚跟', 'must_happen': [], 'end_state': '真正站稳脚跟'},
+                    {'id': 'c006-s2', 'purpose': '抛出更大威胁', 'must_happen': [], 'end_state': '后面还有更大的麻烦'},
+                ],
+            },
+            target_words=1600,
+        )
+        self.assertTrue(report['hook']['ok'])
+
+    def test_validate_chapter_completion_accepts_small_length_overflow_within_tolerance(self):
+        body = '# 第006章\n\n' + ('正文' * 1720)
+        report = cli._validate_chapter_completion(
+            body,
+            {
+                'done_when': '正文',
+                'hook': '',
+                'scenes': [{'id': 'c006-s1', 'purpose': '正文', 'must_happen': [], 'end_state': '正文'}],
+            },
+            target_words=2500,
+        )
+        self.assertTrue(report['length_ok'])
+
+    def test_validate_chapter_completion_does_not_fail_only_for_length(self):
+        body = '# Chapter 006\n\n' + ('Progress moved forward. ' * 220) + 'The chapter closed cleanly.'
+        report = cli._validate_chapter_completion(
+            body,
+            {
+                'done_when': 'Progress moved forward',
+                'hook': '',
+                'scenes': [
+                    {'id': 'c006-s1', 'purpose': 'Progress moved forward', 'must_happen': [], 'end_state': 'Progress moved forward'},
+                    {'id': 'c006-s2', 'purpose': 'chapter closed cleanly', 'must_happen': [], 'end_state': 'chapter closed cleanly'},
+                ],
+            },
+            target_words=1200,
+        )
+        self.assertFalse(report['length_ok'])
+        self.assertTrue(report['passed'])
+
+
+class PipelinePlanningGuardTests(CwdMixin, unittest.TestCase):
+    def _init_project(self, name='pipeline-guard-book'):
+        paths = init_project(self.tmp_path, name, force=True)
+        os.chdir(paths.root)
+        return paths
+
+    def test_pipeline_fallback_commands_do_not_emit_polish_txt_and_do_not_write_past_plans(self):
+        paths = self._init_project('pipeline-guard')
+        snapshot = {
+            'setting_ready': True,
+            'global_outline_ready': True,
+            'volume_md_ready': True,
+            'story_ready': False,
+            'chapter_ready': False,
+            'backfill_ready': False,
+            'existing_chapter_max': 18,
+            'planned_chapter_max': 18,
+        }
+        commands = cli._pipeline_fallback_commands(
+            paths,
+            {
+                'idea': 'continue',
+                'genre': '',
+                'tone': '',
+                'style': '',
+                'target_volumes': 3,
+                'target_chapters': 19,
+                'with_review': False,
+                'with_polish_txt': True,
+                'continue_writing': True,
+            },
+            snapshot,
+            default_config(),
+        )
+        self.assertFalse(any('polish-txt' in item for item in commands))
+        self.assertFalse(any(item.startswith('novel write 19') for item in commands))
+        self.assertTrue(any(item.startswith('novel plan stories') for item in commands))
+        self.assertTrue(any(item.startswith('novel plan chapters') for item in commands))
+
+    def test_validate_pipeline_command_against_state_rejects_write_beyond_planned_chapters(self):
+        args = cli._validated_pipeline_cli_args('novel write 19 --skip-existing', continue_writing=True)
+        error = cli._validate_pipeline_command_against_state(args, {'planned_chapter_max': 18})
+        self.assertIn('exceeds planned chapters', error)
+
+    def test_resolve_pipeline_inputs_prefers_config_targets_over_saved_state_in_continue_mode(self):
+        paths = self._init_project('pipeline-config-targets')
+        cfg = default_config()
+        cfg['project']['autopilot']['target_chapters'] = 800
+        cfg['project']['autopilot']['target_volumes'] = 6
+        saved_state = {
+            'inputs': {
+                'idea': 'old',
+                'genre': '',
+                'tone': '',
+                'style': '',
+                'target_volumes': 2,
+                'target_chapters': 6,
+                'with_review': False,
+                'with_polish_txt': False,
+                'continue_writing': True,
+            }
+        }
+        inputs = cli._resolve_pipeline_inputs(
+            paths,
+            cfg,
+            {
+                'project': {
+                    'autopilot': {
+                        'target_chapters': 800,
+                        'target_volumes': 6,
+                    }
+                }
+            },
+            {
+                'idea': '',
+                'genre': '',
+                'tone': '',
+                'style': '',
+                'target_volumes': 0,
+                'target_chapters': 0,
+                'with_review': False,
+                'with_polish_txt': False,
+                'continue_writing': True,
+            },
+            saved_state,
+        )
+        self.assertEqual(inputs['target_volumes'], 6)
+        self.assertEqual(inputs['target_chapters'], 800)
+
+    def test_pipeline_falls_back_to_deterministic_commands_after_repeated_invalid_write_batches(self):
+        paths = self._init_project('pipeline-fallback-after-invalid')
+        cfg = default_config()
+        cfg['llm']['base_url'] = 'https://example.com/v1'
+        cfg['llm']['model'] = 'demo-model'
+        cfg['project']['autopilot']['target_words'] = 1
+        save_config(paths.config_file, cfg)
+
+        (paths.setting / 'world.md').write_text('# World\n\nready\n', encoding='utf-8')
+        (paths.setting / 'plot_blueprint.md').write_text('# Plot\n\nready\n', encoding='utf-8')
+        (paths.setting / 'characters.yml').write_text('characters:\n  - id: hero\n    name: Lin He\n', encoding='utf-8')
+        (paths.setting / 'cheats.yml').write_text('cheats:\n  - id: ledger\n    name: Ledger Sight\n', encoding='utf-8')
+        (paths.outline / 'global-outline.md').write_text('# Global Outline\n\nready\n', encoding='utf-8')
+        (paths.outline / 'volume-01.md').write_text('# Volume 01\n\nready\n', encoding='utf-8')
+        (paths.outline / 'volume-02.md').write_text('# Volume 02\n\nready\n', encoding='utf-8')
+        cli._dump_yaml(paths.outline / 'volume-01-stories.yml', {'stories': [{'id': 'v01-s01', 'title': 'S1', 'goal': 'G1'}]})
+        cli._dump_yaml(paths.outline / 'volume-02-stories.yml', {'stories': [{'id': 'v02-s01', 'title': 'S2', 'goal': 'G2'}]})
+        cli._dump_yaml(paths.outline / 'volume-01-chapters.yml', {'chapters': [{'chapter': i, 'title': f'C{i}', 'story_unit_id': 'v01-s01', 'summary': 'ok', 'done_when': 'ok', 'opening_state': 'ok', 'ending_state': 'ok', 'hook': 'ok', 'scenes': [{'id': 's1', 'purpose': 'ok'}, {'id': 's2', 'purpose': 'ok'}, {'id': 's3', 'purpose': 'ok'}]} for i in range(1, 11)]})
+        cli._dump_yaml(paths.outline / 'volume-02-chapters.yml', {'chapters': [{'chapter': i, 'title': f'C{i}', 'story_unit_id': 'v02-s01', 'summary': 'ok', 'done_when': 'ok', 'opening_state': 'ok', 'ending_state': 'ok', 'hook': 'ok', 'scenes': [{'id': 's1', 'purpose': 'ok'}, {'id': 's2', 'purpose': 'ok'}, {'id': 's3', 'purpose': 'ok'}]} for i in range(11, 19)]})
+        for i in range(1, 19):
+            (paths.chapters / cli._chapter_filename(i)).write_text(f'# Chapter {i:03d}\n\nready\n', encoding='utf-8')
+
+        planner_calls = []
+        executed = []
+
+        def fake_generate_text(_cfg, **kwargs):
+            user_prompt = kwargs.get('user_prompt', '')
+            if user_prompt.startswith('Document path:'):
+                return 'memory summary'
+            if 'CLI catalog:' not in user_prompt:
+                return json.dumps({'summary': 'initial', 'volume_range': '1-6', 'write_range': '19-24', 'step_notes': {}}, ensure_ascii=False)
+            planner_calls.append(user_prompt)
+            return json.dumps({'summary': 'bad write batch', 'done': False, 'commands': ['novel write 19-24 --skip-existing']}, ensure_ascii=False)
+
+        def make_handler(step_id):
+            def _handler(_args):
+                executed.append(step_id)
+                return 0
+            return _handler
+
+        stdout = io.StringIO()
+        with (
+            patch.object(cli, 'generate_text', side_effect=fake_generate_text),
+            patch.object(cli, '_handle_config_check', side_effect=make_handler('config_check')),
+            patch.object(cli, '_handle_validate_setting', side_effect=make_handler('validate_setting')),
+            patch.object(cli, '_handle_plan_idea', side_effect=make_handler('plan_idea')),
+            patch.object(cli, '_handle_plan_volumes', side_effect=make_handler('plan_volumes')),
+            patch.object(cli, '_handle_plan_stories', side_effect=make_handler('plan_stories')),
+            patch.object(cli, '_handle_plan_chapters', side_effect=make_handler('plan_chapters')),
+            patch.object(cli, '_handle_plan_backfill', side_effect=make_handler('plan_backfill')),
+            patch.object(cli, '_handle_validate_outline', side_effect=make_handler('validate_outline')),
+            patch.object(cli, '_handle_setting_sync', side_effect=make_handler('setting_sync')),
+            patch.object(cli, '_handle_rag_rebuild', side_effect=make_handler('rag_rebuild')),
+            redirect_stdout(stdout),
+        ):
+            rc = cli._handle_pipeline(
+                argparse.Namespace(
+                    idea='',
+                    genre='',
+                    tone='',
+                    style='',
+                    target_volumes=None,
+                    target_chapters=None,
+                    with_review=False,
+                    with_polish_txt=False,
+                    continue_writing=True,
+                    restart=True,
+                )
+            )
+
+        self.assertEqual(rc, 1)
+        self.assertIn('fallback to deterministic command batch after validation error', stdout.getvalue())
+        self.assertNotIn('failed before execution', stdout.getvalue())
+        self.assertIn('plan_idea', executed)
+        self.assertIn('plan_chapters', executed)
+        self.assertIn('plan_backfill', executed)
 
 
 if __name__ == '__main__':

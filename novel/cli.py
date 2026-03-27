@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shlex
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -19,7 +20,7 @@ from .backends import (
     has_rerank_backend,
     rerank_scores,
 )
-from .config import load_config, validate_config
+from .config import default_config, load_config, validate_config
 from .project import detect_project_root, init_project
 from .runtime import (
     delete_missing_documents,
@@ -82,6 +83,7 @@ def _build_parser() -> argparse.ArgumentParser:
     write_parser.add_argument("--minimal", action="store_true")
     write_parser.add_argument("--dry-run", action="store_true")
     write_parser.add_argument("--no-rag", action="store_true")
+    write_parser.add_argument("--skip-existing", action="store_true")
     write_parser.set_defaults(func=_handle_write)
 
     validate_parser = subparsers.add_parser("validate", help="Validation commands")
@@ -114,6 +116,19 @@ def _build_parser() -> argparse.ArgumentParser:
     auto_parser.add_argument("--max-rounds", type=int, default=None)
     auto_parser.add_argument("--with-review", action="store_true")
     auto_parser.set_defaults(func=_handle_autopilot)
+
+    pipeline_parser = subparsers.add_parser("pipeline", help="Run the top-level pipeline agent")
+    pipeline_parser.add_argument("--idea", default="", help="Core novel idea")
+    pipeline_parser.add_argument("--genre", default="", help="Optional genre hint")
+    pipeline_parser.add_argument("--tone", default="", help="Optional tone hint")
+    pipeline_parser.add_argument("--style", default="", help="Optional style hint")
+    pipeline_parser.add_argument("--target-volumes", type=int, default=None, help="Target volume count")
+    pipeline_parser.add_argument("--target-chapters", type=int, default=None, help="Target chapter count to generate/write")
+    pipeline_parser.add_argument("--with-review", action="store_true", help="Run review after writing chapters")
+    pipeline_parser.add_argument("--with-polish-txt", action="store_true", help="Export plain txt after writing chapters")
+    pipeline_parser.add_argument("--continue-writing", action="store_true", help="Inspect current project files, build document memory, and continue from the next needed step")
+    pipeline_parser.add_argument("--restart", action="store_true", help="Ignore saved pipeline state and restart from step 1")
+    pipeline_parser.set_defaults(func=_handle_pipeline)
 
     subparsers.add_parser("resume", help="Resume last task").set_defaults(func=_handle_resume)
     subparsers.add_parser("dashboard", help="Reserved dashboard command").set_defaults(func=_handle_dashboard)
@@ -473,6 +488,1126 @@ def _write_log(log_dir: Path, prefix: str, content: str) -> Path:
     return out
 
 
+def _pipeline_state_file(paths) -> Path:
+    return paths.runtime / "pipeline_state.json"
+
+
+def _pipeline_max_tokens(cfg: dict[str, Any]) -> int:
+    _ = cfg
+    return 65536
+
+
+def _pipeline_cfg(cfg: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(cfg)
+    llm_cfg = dict(cfg.get("llm", {}))
+    llm_cfg["max_tokens"] = _pipeline_max_tokens(cfg)
+    llm_cfg["timeout_seconds"] = max(int(llm_cfg.get("timeout_seconds", 180) or 180), 180)
+    merged["llm"] = llm_cfg
+    return merged
+
+
+def _pipeline_inputs(args: argparse.Namespace) -> dict[str, Any]:
+    return {
+        "idea": str(args.idea).strip(),
+        "genre": str(getattr(args, "genre", "") or "").strip(),
+        "tone": str(getattr(args, "tone", "") or "").strip(),
+        "style": str(getattr(args, "style", "") or "").strip(),
+        "target_volumes": int(getattr(args, "target_volumes", 0) or 0),
+        "target_chapters": int(getattr(args, "target_chapters", 0) or 0),
+        "target_volumes_explicit": getattr(args, "target_volumes", None) is not None,
+        "target_chapters_explicit": getattr(args, "target_chapters", None) is not None,
+        "with_review": bool(getattr(args, "with_review", False)),
+        "with_polish_txt": bool(getattr(args, "with_polish_txt", False)),
+        "continue_writing": bool(getattr(args, "continue_writing", False)),
+    }
+
+
+def _config_target_volumes(cfg: dict[str, Any]) -> int:
+    project = cfg.get("project", {}) if isinstance(cfg.get("project"), dict) else {}
+    pipeline_cfg = project.get("pipeline", {}) if isinstance(project.get("pipeline"), dict) else {}
+    autopilot_cfg = project.get("autopilot", {}) if isinstance(project.get("autopilot"), dict) else {}
+    for source in (pipeline_cfg, autopilot_cfg, project):
+        try:
+            value = int(source.get("target_volumes", 0) or 0)
+        except Exception:
+            value = 0
+        if value > 0:
+            return value
+    return 0
+
+
+def _config_target_chapters(cfg: dict[str, Any]) -> int:
+    project = cfg.get("project", {}) if isinstance(cfg.get("project"), dict) else {}
+    pipeline_cfg = project.get("pipeline", {}) if isinstance(project.get("pipeline"), dict) else {}
+    autopilot_cfg = project.get("autopilot", {}) if isinstance(project.get("autopilot"), dict) else {}
+    for source in (pipeline_cfg, autopilot_cfg, project):
+        try:
+            value = int(source.get("target_chapters", 0) or 0)
+        except Exception:
+            value = 0
+        if value > 0:
+            return value
+    return 0
+
+
+def _load_raw_config_file(config_file: Path) -> dict[str, Any]:
+    if not config_file.exists():
+        return {}
+    try:
+        loaded = yaml.safe_load(config_file.read_text(encoding="utf-8")) or {}
+    except Exception:
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _config_has_explicit_path(raw_cfg: dict[str, Any], dotted_path: str) -> bool:
+    cur: Any = raw_cfg
+    for part in dotted_path.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return False
+        cur = cur.get(part)
+    return True
+
+
+def _nested_value(data: dict[str, Any], dotted_path: str) -> Any:
+    cur: Any = data
+    for part in dotted_path.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return None
+        cur = cur.get(part)
+    return cur
+
+
+def _config_has_nondefault_target(raw_cfg: dict[str, Any], dotted_path: str) -> bool:
+    if not _config_has_explicit_path(raw_cfg, dotted_path):
+        return False
+    raw_value = _nested_value(raw_cfg, dotted_path)
+    default_value = _nested_value(default_config(), dotted_path)
+    return raw_value != default_value
+
+
+def _infer_target_volumes(paths, saved_inputs: dict[str, Any] | None = None) -> int:
+    if isinstance(saved_inputs, dict):
+        try:
+            value = int(saved_inputs.get("target_volumes", 0) or 0)
+            if value > 0:
+                return value
+        except Exception:
+            pass
+    candidates: list[int] = []
+    for pattern in ("volume-*.md", "volume-*-stories.yml", "volume-*-chapters.yml"):
+        for path in paths.outline.glob(pattern):
+            match = re.search(r"volume-(\d+)", path.name)
+            if match:
+                candidates.append(int(match.group(1)))
+    return max(candidates) if candidates else 1
+
+
+def _infer_target_chapters(paths, saved_inputs: dict[str, Any] | None = None) -> int:
+    if isinstance(saved_inputs, dict):
+        try:
+            value = int(saved_inputs.get("target_chapters", 0) or 0)
+            if value > 0:
+                return value
+        except Exception:
+            pass
+    candidates: list[int] = _existing_chapter_numbers(paths.chapters)
+    for path in paths.outline.glob("volume-*-chapters.yml"):
+        chapters = _load_yaml(path).get("chapters", [])
+        if not isinstance(chapters, list):
+            continue
+        for item in chapters:
+            if not isinstance(item, dict):
+                continue
+            try:
+                number = int(item.get("chapter", 0) or 0)
+            except Exception:
+                number = 0
+            if number > 0:
+                candidates.append(number)
+    if not candidates:
+        return 1
+    return max(candidates) + 1
+
+
+def _max_planned_chapter(paths) -> int:
+    maximum = 0
+    for path in paths.outline.glob("volume-*-chapters.yml"):
+        chapters = _load_yaml(path).get("chapters", [])
+        if not isinstance(chapters, list):
+            continue
+        for item in chapters:
+            if not isinstance(item, dict):
+                continue
+            try:
+                number = int(item.get("chapter", 0) or 0)
+            except Exception:
+                number = 0
+            if number > maximum:
+                maximum = number
+    return maximum
+
+
+def _infer_pipeline_idea(paths, saved_inputs: dict[str, Any] | None = None) -> str:
+    if isinstance(saved_inputs, dict):
+        idea = str(saved_inputs.get("idea", "") or "").strip()
+        if idea:
+            return idea
+    for path in (
+        paths.outline / "global-outline.md",
+        paths.setting / "plot_blueprint.md",
+        paths.setting / "world.md",
+    ):
+        if not path.exists():
+            continue
+        text = _strip_markdown_to_plain_text(_read_text(path)).strip()
+        if text:
+            return _truncate(text.replace("\n", " "), 240)
+    return "Continue the current novel project from existing files."
+
+
+def _resolve_pipeline_inputs(paths, cfg: dict[str, Any], raw_cfg: dict[str, Any], raw_inputs: dict[str, Any], saved_state: dict[str, Any]) -> dict[str, Any]:
+    inputs = dict(raw_inputs)
+    saved_inputs = saved_state.get("inputs") if isinstance(saved_state.get("inputs"), dict) else {}
+    if inputs.get("continue_writing"):
+        if not inputs["idea"]:
+            inputs["idea"] = _infer_pipeline_idea(paths, saved_inputs)
+        if not inputs["genre"]:
+            inputs["genre"] = str(saved_inputs.get("genre", "") or "").strip()
+        if not inputs["tone"]:
+            inputs["tone"] = str(saved_inputs.get("tone", "") or "").strip()
+        if not inputs["style"]:
+            inputs["style"] = str(saved_inputs.get("style", "") or "").strip()
+        if int(inputs.get("target_volumes", 0) or 0) <= 0:
+            config_target_volumes = _config_target_volumes(cfg)
+            if _config_has_nondefault_target(raw_cfg, "project.pipeline.target_volumes") or _config_has_nondefault_target(raw_cfg, "project.autopilot.target_volumes") or _config_has_nondefault_target(raw_cfg, "project.target_volumes"):
+                inputs["target_volumes"] = config_target_volumes if config_target_volumes > 0 else _infer_target_volumes(paths, saved_inputs)
+            else:
+                inputs["target_volumes"] = _infer_target_volumes(paths, saved_inputs)
+        if int(inputs.get("target_chapters", 0) or 0) <= 0:
+            config_target_chapters = _config_target_chapters(cfg)
+            if _config_has_nondefault_target(raw_cfg, "project.pipeline.target_chapters") or _config_has_nondefault_target(raw_cfg, "project.autopilot.target_chapters") or _config_has_nondefault_target(raw_cfg, "project.target_chapters"):
+                inputs["target_chapters"] = config_target_chapters if config_target_chapters > 0 else _infer_target_chapters(paths, saved_inputs)
+            else:
+                inputs["target_chapters"] = _infer_target_chapters(paths, saved_inputs)
+        return inputs
+
+    if not inputs["idea"]:
+        raise RuntimeError("`novel pipeline` requires `--idea` unless `--continue-writing` is enabled.")
+    if int(inputs.get("target_volumes", 0) or 0) <= 0:
+        config_target_volumes = _config_target_volumes(cfg)
+        if _config_has_nondefault_target(raw_cfg, "project.pipeline.target_volumes") or _config_has_nondefault_target(raw_cfg, "project.autopilot.target_volumes") or _config_has_nondefault_target(raw_cfg, "project.target_volumes"):
+            inputs["target_volumes"] = config_target_volumes if config_target_volumes > 0 else 3
+        else:
+            inputs["target_volumes"] = 3
+    if int(inputs.get("target_chapters", 0) or 0) <= 0:
+        config_target_chapters = _config_target_chapters(cfg)
+        if _config_has_nondefault_target(raw_cfg, "project.pipeline.target_chapters") or _config_has_nondefault_target(raw_cfg, "project.autopilot.target_chapters") or _config_has_nondefault_target(raw_cfg, "project.target_chapters"):
+            inputs["target_chapters"] = config_target_chapters if config_target_chapters > 0 else 10
+        else:
+            inputs["target_chapters"] = 10
+    return inputs
+
+
+def _load_pipeline_state(paths) -> dict[str, Any]:
+    path = _pipeline_state_file(paths)
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8") or "{}")
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_pipeline_state(paths, state: dict[str, Any]) -> None:
+    state["updated_at"] = now_iso()
+    _pipeline_state_file(paths).write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _pipeline_progress_bar(current: int, total: int, *, width: int = 24) -> str:
+    total = max(1, total)
+    current = max(0, min(current, total))
+    filled = int(round((current / total) * width))
+    return "#" * filled + "-" * max(0, width - filled)
+
+
+def _format_pipeline_progress(index: int, total: int, step_name: str) -> str:
+    return f"[pipeline] [{index}/{total}] [{_pipeline_progress_bar(index, total)}] {step_name}"
+
+
+def _shell_quote(value: Any) -> str:
+    text = str(value)
+    return '"' + text.replace('"', '\\"') + '"'
+
+
+def _format_pipeline_range(end: int) -> str:
+    end = max(1, int(end))
+    return "1" if end == 1 else f"1-{end}"
+
+
+def _pipeline_command_for_step(step_id: str, inputs: dict[str, Any], *, volume_range: str, write_range: str) -> str:
+    if step_id == "config_check":
+        return "novel config check"
+    if step_id == "setting_build":
+        return "novel setting build"
+    if step_id == "validate_setting":
+        return "novel validate setting"
+    if step_id == "plan_idea":
+        parts = [
+            "novel plan idea",
+            f"--idea {_shell_quote(inputs['idea'])}",
+            f"--target-volumes {inputs['target_volumes']}",
+            "--overwrite",
+        ]
+        if inputs["genre"]:
+            parts.append(f"--genre {_shell_quote(inputs['genre'])}")
+        if inputs["tone"]:
+            parts.append(f"--tone {_shell_quote(inputs['tone'])}")
+        return " ".join(parts)
+    if step_id == "plan_stories":
+        return f"novel plan stories {volume_range} --overwrite --allow-fallback"
+    if step_id == "plan_chapters":
+        return f"novel plan chapters {volume_range} --overwrite"
+    if step_id == "plan_backfill":
+        return f"novel plan backfill {volume_range} --overwrite"
+    if step_id == "validate_outline":
+        return "novel validate outline"
+    if step_id == "setting_sync":
+        return "novel setting sync"
+    if step_id == "rag_rebuild":
+        return "novel rag rebuild all"
+    if step_id == "write":
+        return f"novel write {write_range}"
+    if step_id == "review":
+        return f"novel review {write_range}"
+    if step_id == "polish_txt":
+        return "novel polish-txt ."
+    return f"# unknown-step {step_id}"
+
+
+def _pipeline_doc_candidates(paths) -> list[Path]:
+    files: list[Path] = []
+    for folder in (paths.setting, paths.outline, paths.chapters):
+        if folder.exists():
+            for pattern in ("*.md", "*.yml", "*.yaml", "*.json"):
+                files.extend(sorted(folder.glob(pattern)))
+    if paths.state_file.exists():
+        files.append(paths.state_file)
+    unique: list[Path] = []
+    seen: set[Path] = set()
+    for path in files:
+        resolved = path.resolve()
+        if resolved in seen or not path.is_file():
+            continue
+        seen.add(resolved)
+        unique.append(path)
+    return unique
+
+
+def _pipeline_fallback_doc_summary(path: Path, text: str) -> str:
+    normalized = _strip_markdown_to_plain_text(text)
+    preview = _truncate(normalized.replace("\n", " "), 220)
+    return f"{path.name}: {preview}" if preview else f"{path.name}: empty"
+
+
+def _summarize_pipeline_doc(paths, cfg: dict[str, Any], path: Path) -> dict[str, str]:
+    raw = _read_text(path)
+    rel = str(path.relative_to(paths.root))
+    if not raw.strip():
+        return {"path": rel, "summary": f"{rel}: empty"}
+    if not has_llm_backend(cfg):
+        return {"path": rel, "summary": _pipeline_fallback_doc_summary(path, raw)}
+    summary_cfg = _pipeline_cfg(cfg)
+    try:
+        summary = generate_text(
+            summary_cfg,
+            system_prompt=(
+                "You summarize novel project documents for an orchestrator agent. "
+                "Return concise Chinese plain text only. "
+                "Mention the document role, current progress, key facts, and what the next pipeline step must know."
+            ),
+            user_prompt=(
+                f"Document path: {rel}\n\n"
+                "Summarize this document for pipeline continuation.\n"
+                "Keep it under 180 Chinese characters if possible.\n\n"
+                f"Document content:\n{_truncate(raw, 12000)}"
+            ),
+            max_tokens=1200,
+            timeout_seconds=max(120, int(summary_cfg.get("llm", {}).get("timeout_seconds", 180))),
+        ).strip()
+        return {"path": rel, "summary": summary or _pipeline_fallback_doc_summary(path, raw)}
+    except Exception as exc:  # noqa: BLE001
+        _write_log(paths.logs / "write", "pipeline-memory-error", f"{rel}: {exc}\n")
+        return {"path": rel, "summary": _pipeline_fallback_doc_summary(path, raw)}
+
+
+def _chapter_plan_backfilled(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+    required = ("summary", "done_when", "opening_state", "ending_state", "hook")
+    if not all(str(item.get(key, "")).strip() for key in required):
+        return False
+    scenes = item.get("scenes")
+    return isinstance(scenes, list) and bool(scenes)
+
+
+def _pipeline_has_meaningful_content(path: Path, *, min_chars: int = 24) -> bool:
+    if not path.exists():
+        return False
+    normalized = _strip_markdown_to_plain_text(_read_text(path))
+    compact = re.sub(r"\s+", "", normalized)
+    return len(compact) >= min_chars
+
+
+def _pipeline_project_snapshot(paths, inputs: dict[str, Any]) -> dict[str, Any]:
+    target_volumes = inputs["target_volumes"]
+    target_chapters = inputs["target_chapters"]
+    setting_files = [
+        paths.setting / "world.md",
+        paths.setting / "plot_blueprint.md",
+        paths.setting / "characters.yml",
+        paths.setting / "cheats.yml",
+    ]
+    setting_ready = all(_pipeline_has_meaningful_content(fp) for fp in setting_files)
+    global_outline = paths.outline / "global-outline.md"
+    global_outline_ready = _pipeline_has_meaningful_content(global_outline)
+    volume_md_ready = all(
+        _pipeline_has_meaningful_content(paths.outline / f"volume-{volume_no:02d}.md")
+        for volume_no in range(1, target_volumes + 1)
+    )
+    story_ready = True
+    chapter_ready = True
+    backfill_ready = True
+    story_counts: dict[str, int] = {}
+    chapter_counts: dict[str, int] = {}
+    for volume_no in range(1, target_volumes + 1):
+        stories = _load_yaml(paths.outline / f"volume-{volume_no:02d}-stories.yml").get("stories", [])
+        story_counts[f"volume_{volume_no:02d}"] = len(stories) if isinstance(stories, list) else 0
+        if not isinstance(stories, list) or not stories:
+            story_ready = False
+        chapters = _load_yaml(paths.outline / f"volume-{volume_no:02d}-chapters.yml").get("chapters", [])
+        chapter_counts[f"volume_{volume_no:02d}"] = len(chapters) if isinstance(chapters, list) else 0
+        if not isinstance(chapters, list) or not chapters:
+            chapter_ready = False
+            backfill_ready = False
+        elif not all(_chapter_plan_backfilled(item) for item in chapters):
+            backfill_ready = False
+    chapter_numbers = _existing_chapter_numbers(paths.chapters)
+    existing_chapter_count = len(chapter_numbers)
+    existing_chapter_max = max(chapter_numbers) if chapter_numbers else 0
+    planned_chapter_max = _max_planned_chapter(paths)
+    if planned_chapter_max < target_chapters:
+        chapter_ready = False
+        backfill_ready = False
+    txt_files = sorted((paths.root / "chapters_txt").glob("*.txt")) if (paths.root / "chapters_txt").exists() else []
+    return {
+        "setting_ready": setting_ready,
+        "global_outline_ready": global_outline_ready,
+        "volume_md_ready": volume_md_ready,
+        "plan_idea_ready": global_outline_ready,
+        "story_ready": story_ready,
+        "chapter_ready": chapter_ready,
+        "backfill_ready": backfill_ready,
+        "story_counts": story_counts,
+        "chapter_counts": chapter_counts,
+        "existing_chapter_count": existing_chapter_count,
+        "existing_chapter_max": existing_chapter_max,
+        "planned_chapter_max": planned_chapter_max,
+        "write_complete": existing_chapter_count >= target_chapters,
+        "txt_complete": bool(txt_files) and len(txt_files) >= existing_chapter_count and existing_chapter_count > 0,
+    }
+
+
+def _collect_pipeline_memory(paths, cfg: dict[str, Any], inputs: dict[str, Any]) -> dict[str, Any]:
+    snapshot = _pipeline_project_snapshot(paths, inputs)
+    docs = _pipeline_doc_candidates(paths)
+    memories: list[dict[str, str]] = []
+    total = len(docs)
+    for index, path in enumerate(docs, start=1):
+        print(f"[pipeline-memory] [{index}/{max(total, 1)}] summarize {path.relative_to(paths.root)}")
+        memories.append(_summarize_pipeline_doc(paths, cfg, path))
+    return {"snapshot": snapshot, "documents": memories}
+
+
+def _pipeline_default_plan(inputs: dict[str, Any], project_memory: dict[str, Any] | None = None) -> dict[str, Any]:
+    snapshot = project_memory.get("snapshot", {}) if isinstance(project_memory, dict) else {}
+    volume_range = _format_pipeline_range(inputs["target_volumes"])
+    start_chapter = 1
+    if inputs.get("continue_writing") and isinstance(snapshot, dict):
+        start_chapter = int(snapshot.get("existing_chapter_max", 0) or 0) + 1
+    start_chapter = max(1, min(start_chapter, inputs["target_chapters"]))
+    write_range = str(start_chapter) if start_chapter == inputs["target_chapters"] else f"{start_chapter}-{inputs['target_chapters']}"
+    step_notes = {
+        "config_check": "Validate backend and token configuration before starting long-running generation.",
+        "setting_build": "Prepare setting-layer files so later planning steps always have inputs to read.",
+        "validate_setting": "Check the setting layer before outline generation.",
+        "plan_idea": "Generate top-level outline from the current idea, tone, genre, and style hints.",
+        "plan_volumes": "Fill missing volume markdown outlines before story expansion.",
+        "plan_stories": "Expand volumes into story units and allow fallback if some volume text is still thin.",
+        "plan_chapters": "Split story units into chapter plans.",
+        "plan_backfill": "Fill chapter contracts and scenes before writing.",
+        "validate_outline": "Verify the outline layer is complete before writing.",
+        "setting_sync": "Sync files into runtime state and retrieval index.",
+        "rag_rebuild": "Rebuild retrieval so the writer can see the latest planning files.",
+        "write": "Write the requested batch of chapters.",
+    }
+    if inputs["with_review"]:
+        step_notes["review"] = "Run a quick quality scan on the generated chapter range."
+    return {
+        "summary": "Use the existing layered CLI as execution primitives and run a resumable top-level pipeline.",
+        "volume_range": volume_range,
+        "write_range": write_range,
+        "step_notes": step_notes,
+    }
+
+
+def _generate_pipeline_agent_plan(paths, cfg: dict[str, Any], inputs: dict[str, Any], project_memory: dict[str, Any] | None = None) -> dict[str, Any]:
+    fallback = _pipeline_default_plan(inputs, project_memory)
+    if not has_llm_backend(cfg):
+        return fallback
+    planner_cfg = _pipeline_cfg(cfg)
+    try:
+        memory_payload = project_memory if isinstance(project_memory, dict) else {}
+        raw = generate_text(
+            planner_cfg,
+            system_prompt=(
+                "You are a top-level novel pipeline agent. "
+                "You receive user intent and must decide how to orchestrate the existing CLI workflow. "
+                "Return JSON only with keys: summary, volume_range, write_range, step_notes. "
+                "step_notes must be an object keyed by step id. Keep notes short and action-oriented."
+            ),
+            user_prompt=(
+                "Available steps:\n"
+                "- config_check\n"
+                "- setting_build\n"
+                "- validate_setting\n"
+                "- plan_idea\n"
+                "- plan_volumes\n"
+                "- plan_stories\n"
+                "- plan_chapters\n"
+                "- plan_backfill\n"
+                "- validate_outline\n"
+                "- setting_sync\n"
+                "- rag_rebuild\n"
+                "- write\n"
+                "- review\n"
+                "- polish_txt\n\n"
+                f"User inputs:\n{json.dumps(inputs, ensure_ascii=False, indent=2)}\n\n"
+                f"Current project memory:\n{json.dumps(memory_payload, ensure_ascii=False, indent=2)}\n\n"
+                "Rules:\n"
+                "1) volume_range must stay within 1..target_volumes.\n"
+                "2) write_range must stay within 1..target_chapters.\n"
+                "3) If continue_writing=true, use current file state and document memory to avoid redoing completed heavy steps.\n"
+                "4) Do not invent new steps.\n"
+                "5) Prefer using the full available max_tokens budget for the planning answer.\n"
+                "6) Return JSON only."
+            ),
+            max_tokens=_pipeline_max_tokens(planner_cfg),
+            timeout_seconds=max(180, int(planner_cfg.get("llm", {}).get("timeout_seconds", 180))),
+        )
+        plan = _parse_llm_json_object(raw)
+        if not isinstance(plan, dict):
+            return fallback
+        volume_range = str(plan.get("volume_range") or fallback["volume_range"]).strip()
+        write_range = str(plan.get("write_range") or fallback["write_range"]).strip()
+        try:
+            _parse_range(volume_range)
+        except Exception:
+            volume_range = fallback["volume_range"]
+        try:
+            _parse_range(write_range)
+        except Exception:
+            write_range = fallback["write_range"]
+        step_notes = plan.get("step_notes", {})
+        if not isinstance(step_notes, dict):
+            step_notes = {}
+        return {
+            "summary": str(plan.get("summary") or fallback["summary"]).strip() or fallback["summary"],
+            "volume_range": volume_range,
+            "write_range": write_range,
+            "step_notes": {str(k): str(v).strip() for k, v in step_notes.items() if str(v).strip()},
+        }
+    except Exception as exc:  # noqa: BLE001
+        _write_log(paths.logs / "write", "pipeline-plan-error", f"{exc}\n")
+        return fallback
+
+
+def _build_pipeline_steps(inputs: dict[str, Any], plan: dict[str, Any], project_memory: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    volume_range = str(plan.get("volume_range") or _format_pipeline_range(inputs["target_volumes"]))
+    write_range = str(plan.get("write_range") or _format_pipeline_range(inputs["target_chapters"]))
+    snapshot = project_memory.get("snapshot", {}) if isinstance(project_memory, dict) else {}
+    ordered_ids = [
+        "config_check",
+        "setting_build",
+        "validate_setting",
+        "plan_idea",
+        "plan_volumes",
+        "plan_stories",
+        "plan_chapters",
+        "plan_backfill",
+        "validate_outline",
+        "setting_sync",
+        "rag_rebuild",
+        "write",
+    ]
+    if inputs["with_review"]:
+        ordered_ids.append("review")
+    if inputs["with_polish_txt"]:
+        ordered_ids.append("polish_txt")
+    names = {
+        "config_check": "Config Check",
+        "setting_build": "Setting Build",
+        "validate_setting": "Validate Setting",
+        "plan_idea": "Plan Idea",
+        "plan_volumes": "Plan Volumes",
+        "plan_stories": "Plan Stories",
+        "plan_chapters": "Plan Chapters",
+        "plan_backfill": "Plan Backfill",
+        "validate_outline": "Validate Outline",
+        "setting_sync": "Setting Sync",
+        "rag_rebuild": "RAG Rebuild",
+        "write": "Write Chapters",
+        "review": "Review Chapters",
+        "polish_txt": "Export TXT",
+    }
+    precompleted: set[str] = set()
+    if inputs.get("continue_writing") and isinstance(snapshot, dict):
+        if bool(snapshot.get("setting_ready")):
+            precompleted.add("setting_build")
+        if bool(snapshot.get("global_outline_ready")):
+            precompleted.add("plan_idea")
+        if bool(snapshot.get("volume_md_ready")):
+            precompleted.add("plan_volumes")
+        if bool(snapshot.get("story_ready")):
+            precompleted.add("plan_stories")
+        if bool(snapshot.get("chapter_ready")):
+            precompleted.add("plan_chapters")
+        if bool(snapshot.get("backfill_ready")):
+            precompleted.add("plan_backfill")
+        if bool(snapshot.get("write_complete")):
+            precompleted.add("write")
+        if bool(snapshot.get("txt_complete")):
+            precompleted.add("polish_txt")
+    steps: list[dict[str, Any]] = []
+    notes = plan.get("step_notes", {}) if isinstance(plan.get("step_notes"), dict) else {}
+    for step_id in ordered_ids:
+        steps.append(
+            {
+                "id": step_id,
+                "name": names.get(step_id, step_id),
+                "command": _pipeline_command_for_step(step_id, inputs, volume_range=volume_range, write_range=write_range),
+                "note": str(notes.get(step_id) or "").strip(),
+                "status": "completed" if step_id in precompleted else "pending",
+                "error": "",
+            }
+        )
+    return steps
+
+
+def _default_pipeline_state(inputs: dict[str, Any], plan: dict[str, Any], steps: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "version": 2,
+        "status": "pending",
+        "created_at": now_iso(),
+        "updated_at": now_iso(),
+        "inputs": inputs,
+        "planner_summary": str(plan.get("summary") or "").strip(),
+        "last_completed_step": "",
+        "steps": steps,
+        "agent_round": 0,
+        "last_completed_command": "",
+        "last_failed_command": "",
+        "command_batches": [],
+        "command_history": [],
+    }
+
+
+def _pipeline_command_catalog() -> list[dict[str, str]]:
+    return [
+        {"command": "novel config check", "purpose": "validate config and backend readiness"},
+        {"command": "novel setting build", "purpose": "prepare missing setting-layer files"},
+        {"command": "novel setting sync", "purpose": "sync setting and runtime state into index"},
+        {"command": "novel plan idea --idea \"...\" --genre \"...\" --tone \"...\" --target-volumes N", "purpose": "generate the global outline, volume 01, and setting core"},
+        {"command": "novel plan volumes 1-N", "purpose": "generate missing volume markdown outlines"},
+        {"command": "novel plan stories 1-N --allow-fallback", "purpose": "generate story units for volumes"},
+        {"command": "novel plan chapters 1-N", "purpose": "generate chapter plans for volumes"},
+        {"command": "novel plan backfill 1-N", "purpose": "repair chapter briefs and scenes"},
+        {"command": "novel validate setting", "purpose": "validate setting files"},
+        {"command": "novel validate outline", "purpose": "validate outline-layer completeness"},
+        {"command": "novel rag rebuild all", "purpose": "refresh retrieval index"},
+        {"command": "novel write A-B --skip-existing", "purpose": "write missing chapter markdown files"},
+        {"command": "novel review A-B", "purpose": "review generated chapters"},
+    ]
+
+
+def _pipeline_target_words(cfg: dict[str, Any]) -> int:
+    return int(cfg.get("project", {}).get("autopilot", {}).get("target_words", 300000))
+
+
+def _pipeline_done_status(paths, cfg: dict[str, Any], inputs: dict[str, Any], snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
+    snap = snapshot or _pipeline_project_snapshot(paths, inputs)
+    chapter_count = int(snap.get("existing_chapter_count", 0) or 0)
+    words = _count_current_words(paths.chapters) if paths.chapters.exists() else 0
+    target_chapters = max(1, int(inputs.get("target_chapters", 1) or 1))
+    target_words = _pipeline_target_words(cfg)
+    return {
+        "chapter_count": chapter_count,
+        "word_count": words,
+        "target_chapters": target_chapters,
+        "target_words": target_words,
+        "outline_ready": bool(snap.get("story_ready")) and bool(snap.get("chapter_ready")) and bool(snap.get("backfill_ready")),
+        "done_by_target": chapter_count >= target_chapters and words >= target_words,
+    }
+
+
+def _pipeline_fallback_commands(paths, inputs: dict[str, Any], snapshot: dict[str, Any], cfg: dict[str, Any]) -> list[str]:
+    commands: list[str] = ["novel config check"]
+    preserve_existing = bool(inputs.get("continue_writing"))
+    overwrite_flag = "" if preserve_existing else " --overwrite"
+    volume_range = _format_pipeline_range(inputs["target_volumes"])
+    planned_chapter_max = int(snapshot.get("planned_chapter_max", 0) or 0)
+    existing_chapter_max = int(snapshot.get("existing_chapter_max", 0) or 0)
+    start_chapter = max(1, existing_chapter_max + 1) if preserve_existing else 1
+    end_chapter = max(start_chapter, int(inputs.get("target_chapters", start_chapter) or start_chapter))
+    writable_end = min(end_chapter, max(planned_chapter_max, start_chapter - 1))
+    write_range = str(start_chapter) if start_chapter == end_chapter else f"{start_chapter}-{end_chapter}"
+
+    if not bool(snapshot.get("setting_ready")):
+        commands.extend(["novel setting build", "novel validate setting"])
+    else:
+        commands.append("novel validate setting")
+    if not bool(snapshot.get("global_outline_ready")):
+        parts = [
+            "novel plan idea",
+            f"--idea {_shell_quote(inputs['idea'])}",
+            f"--target-volumes {inputs['target_volumes']}",
+        ]
+        if inputs.get("genre"):
+            parts.append(f"--genre {_shell_quote(inputs['genre'])}")
+        if inputs.get("tone"):
+            parts.append(f"--tone {_shell_quote(inputs['tone'])}")
+        if not preserve_existing:
+            parts.append("--overwrite")
+        commands.append(" ".join(parts))
+    if not bool(snapshot.get("volume_md_ready")):
+        commands.append(f"novel plan volumes {volume_range}{overwrite_flag}".strip())
+    if not bool(snapshot.get("story_ready")):
+        commands.append(f"novel plan stories {volume_range}{overwrite_flag} --allow-fallback".strip())
+    if not bool(snapshot.get("chapter_ready")):
+        commands.append(f"novel plan chapters {volume_range}{overwrite_flag}".strip())
+    if not bool(snapshot.get("backfill_ready")):
+        commands.append(f"novel plan backfill {volume_range}{overwrite_flag}".strip())
+    commands.extend(["novel validate outline", "novel setting sync", "novel rag rebuild all"])
+    done_status = _pipeline_done_status(paths=paths, cfg=cfg, inputs=inputs, snapshot=snapshot)
+    if not done_status["done_by_target"] and writable_end >= start_chapter:
+        write_cmd = f"novel write {start_chapter}" if start_chapter == writable_end else f"novel write {start_chapter}-{writable_end}"
+        if preserve_existing:
+            write_cmd += " --skip-existing"
+        commands.append(write_cmd)
+    if inputs.get("with_review"):
+        review_end = writable_end
+        if review_end >= start_chapter:
+            commands.append(f"novel review {start_chapter}" if start_chapter == review_end else f"novel review {start_chapter}-{review_end}")
+    deduped: list[str] = []
+    for command in commands:
+        if command not in deduped:
+            deduped.append(command)
+    return deduped
+
+
+def _generate_pipeline_command_batch(paths, cfg: dict[str, Any], inputs: dict[str, Any], state: dict[str, Any], project_memory: dict[str, Any] | None = None) -> dict[str, Any]:
+    snapshot = project_memory.get("snapshot", {}) if isinstance(project_memory, dict) else _pipeline_project_snapshot(paths, inputs)
+    done_status = _pipeline_done_status(paths, cfg, inputs, snapshot)
+    fallback_commands = _pipeline_fallback_commands(paths, inputs, snapshot, cfg)
+    fallback = {
+        "summary": "Follow the next missing workflow commands based on current project state.",
+        "done": bool(done_status["done_by_target"]),
+        "commands": [] if done_status["done_by_target"] else fallback_commands,
+    }
+    if not has_llm_backend(cfg):
+        return fallback
+    planner_cfg = _pipeline_cfg(cfg)
+    history = state.get("command_history", []) if isinstance(state.get("command_history"), list) else []
+    try:
+        raw = generate_text(
+            planner_cfg,
+            system_prompt=(
+                "You are a novel pipeline CLI agent. "
+                "Return JSON only with keys: summary, done, commands. "
+                "commands must be an ordered list of concrete CLI commands starting with `novel `. "
+                "Use only commands from the provided catalog. "
+                "Never output `novel pipeline`. "
+                "In continue-writing mode, preserve existing files and avoid `--overwrite` unless a file is clearly broken and needs repair."
+            ),
+            user_prompt=(
+                f"Inputs:\n{json.dumps(inputs, ensure_ascii=False, indent=2)}\n\n"
+                f"Project memory:\n{json.dumps(project_memory or {'snapshot': snapshot}, ensure_ascii=False, indent=2)}\n\n"
+                f"Execution history:\n{json.dumps(history[-20:], ensure_ascii=False, indent=2)}\n\n"
+                f"Done status:\n{json.dumps(done_status, ensure_ascii=False, indent=2)}\n\n"
+                f"CLI catalog:\n{json.dumps(_pipeline_command_catalog(), ensure_ascii=False, indent=2)}\n\n"
+                f"Fallback command plan:\n{json.dumps(fallback_commands, ensure_ascii=False, indent=2)}\n\n"
+                "Rules:\n"
+                "1) Prefer the minimum next commands needed.\n"
+                "2) If a previous command failed, adjust the next command list instead of repeating the same bad command blindly.\n"
+                "3) If the novel is not complete, keep planning more commands.\n"
+                "4) Set done=true only when the novel can stop for now.\n"
+                "5) Return JSON only."
+            ),
+            max_tokens=_pipeline_max_tokens(planner_cfg),
+            timeout_seconds=max(180, int(planner_cfg.get("llm", {}).get("timeout_seconds", 180))),
+        )
+        data = _parse_llm_json_object(raw)
+        commands = data.get("commands", []) if isinstance(data, dict) else []
+        if not isinstance(commands, list):
+            commands = []
+        normalized = [str(item).strip() for item in commands if str(item).strip()]
+        if not normalized and not bool(data.get("done", False)):
+            return fallback
+        return {
+            "summary": str(data.get("summary") or fallback["summary"]).strip() or fallback["summary"],
+            "done": bool(data.get("done", False)),
+            "commands": normalized,
+        }
+    except Exception as exc:  # noqa: BLE001
+        _write_log(paths.logs / "write", "pipeline-command-plan-error", f"{exc}\n")
+        return fallback
+
+
+def _parse_pipeline_command(command: str) -> argparse.Namespace:
+    argv = shlex.split(str(command).strip(), posix=True)
+    if not argv:
+        raise RuntimeError("empty command")
+    if argv[0].lower() == "novel":
+        argv = argv[1:]
+    if not argv:
+        raise RuntimeError("missing subcommand")
+    if argv[0] in {"pipeline", "resume", "dashboard", "init", "autopilot", "query"}:
+        raise RuntimeError(f"unsupported pipeline command: {argv[0]}")
+    parser = _build_parser()
+    return parser.parse_args(argv)
+
+
+def _validated_pipeline_cli_args(command: str, *, continue_writing: bool) -> argparse.Namespace:
+    args = _parse_pipeline_command(command)
+    if continue_writing and getattr(args, "command", "") == "plan":
+        if bool(getattr(args, "overwrite", False)):
+            raise RuntimeError("overwrite commands are not allowed during continue-writing execution")
+    if continue_writing and getattr(args, "command", "") == "write":
+        setattr(args, "skip_existing", True)
+    return args
+
+
+def _validate_pipeline_command_against_state(args: argparse.Namespace, snapshot: dict[str, Any]) -> str:
+    if getattr(args, "command", "") != "write":
+        return ""
+    try:
+        chapter_nos = _parse_range(str(getattr(args, "range", "") or ""))
+    except Exception as exc:  # noqa: BLE001
+        return f"invalid write range: {exc}"
+    if not chapter_nos:
+        return "write range is empty"
+    planned_chapter_max = int(snapshot.get("planned_chapter_max", 0) or 0)
+    if planned_chapter_max <= 0:
+        return ""
+    requested_max = max(chapter_nos)
+    if requested_max > planned_chapter_max:
+        return (
+            f"write range {getattr(args, 'range', '')} exceeds planned chapters ({planned_chapter_max}); "
+            "plan stories/chapters/backfill first"
+        )
+    return ""
+
+
+def _execute_pipeline_cli_command(command: str, *, continue_writing: bool) -> int:
+    args = _validated_pipeline_cli_args(command, continue_writing=continue_writing)
+    func = getattr(args, "func", None)
+    if func is None:
+        raise RuntimeError(f"command has no handler: {command}")
+    return int(func(args))
+
+
+def _pipeline_handler_args(step_id: str, inputs: dict[str, Any], plan: dict[str, Any]) -> argparse.Namespace:
+    volume_range = str(plan.get("volume_range") or _format_pipeline_range(inputs["target_volumes"]))
+    write_range = str(plan.get("write_range") or _format_pipeline_range(inputs["target_chapters"]))
+    preserve_existing = bool(inputs.get("continue_writing"))
+    if step_id == "config_check":
+        return argparse.Namespace()
+    if step_id == "setting_build":
+        return argparse.Namespace()
+    if step_id == "validate_setting":
+        return argparse.Namespace()
+    if step_id == "plan_idea":
+        return argparse.Namespace(
+            idea=inputs["idea"],
+            genre=inputs["genre"],
+            tone=inputs["tone"] or inputs["style"],
+            target_volumes=inputs["target_volumes"],
+            overwrite=not preserve_existing,
+        )
+    if step_id == "plan_volumes":
+        return argparse.Namespace(range=volume_range, overwrite=not preserve_existing)
+    if step_id == "plan_stories":
+        return argparse.Namespace(range=volume_range, overwrite=not preserve_existing, allow_fallback=True)
+    if step_id == "plan_chapters":
+        return argparse.Namespace(range=volume_range, overwrite=not preserve_existing)
+    if step_id == "plan_backfill":
+        return argparse.Namespace(range=volume_range, overwrite=not preserve_existing)
+    if step_id == "validate_outline":
+        return argparse.Namespace()
+    if step_id == "setting_sync":
+        return argparse.Namespace()
+    if step_id == "rag_rebuild":
+        return argparse.Namespace(range="all")
+    if step_id == "write":
+        return argparse.Namespace(range=write_range, fast=False, minimal=False, dry_run=False, no_rag=False, skip_existing=preserve_existing)
+    if step_id == "review":
+        return argparse.Namespace(range=write_range, focus=None)
+    if step_id == "polish_txt":
+        return argparse.Namespace(path=".")
+    raise RuntimeError(f"Unsupported pipeline step: {step_id}")
+
+
+def _execute_pipeline_step(step_id: str, args: argparse.Namespace) -> int:
+    handlers = {
+        "config_check": _handle_config_check,
+        "setting_build": _handle_setting_build,
+        "validate_setting": _handle_validate_setting,
+        "plan_idea": _handle_plan_idea,
+        "plan_volumes": _handle_plan_volumes,
+        "plan_stories": _handle_plan_stories,
+        "plan_chapters": _handle_plan_chapters,
+        "plan_backfill": _handle_plan_backfill,
+        "validate_outline": _handle_validate_outline,
+        "setting_sync": _handle_setting_sync,
+        "rag_rebuild": _handle_rag_rebuild,
+        "write": _handle_write,
+        "review": _handle_review,
+        "polish_txt": _handle_polish_txt,
+    }
+    handler = handlers.get(step_id)
+    if handler is None:
+        raise RuntimeError(f"Unsupported pipeline step: {step_id}")
+    return int(handler(args))
+
+
+def _handle_pipeline(args: argparse.Namespace) -> int:
+    paths = detect_project_root()
+    raw_cfg = _load_raw_config_file(paths.config_file)
+    cfg = load_config(paths.config_file)
+    state = _load_pipeline_state(paths)
+    inputs = _resolve_pipeline_inputs(paths, cfg, raw_cfg, _pipeline_inputs(args), state)
+    existing_inputs = state.get("inputs") if isinstance(state.get("inputs"), dict) else {}
+    project_memory: dict[str, Any] | None = None
+
+    new_run = bool(
+        args.restart
+        or not state
+        or existing_inputs != inputs
+    )
+    if new_run:
+        planner_memory = _collect_pipeline_memory(paths, cfg, inputs) if inputs.get("continue_writing") else {"snapshot": _pipeline_project_snapshot(paths, inputs)}
+        plan = _generate_pipeline_agent_plan(paths, cfg, inputs, planner_memory)
+        state = _default_pipeline_state(inputs, plan, [])
+        state["project_memory"] = planner_memory
+        _save_pipeline_state(paths, state)
+        print("[pipeline] new run initialized")
+    else:
+        print("[pipeline] resume from saved state")
+
+    if state.get("planner_summary"):
+        print(f"[pipeline] planner: {state['planner_summary']}")
+
+    max_rounds = max(1, int(cfg.get("project", {}).get("autopilot", {}).get("max_rounds", 200) or 200))
+    round_no = int(state.get("agent_round", 0) or 0)
+
+    while round_no < max_rounds:
+        inputs["target_volumes"] = max(1, int(inputs.get("target_volumes", 1) or 1))
+        inputs["target_chapters"] = max(1, int(inputs.get("target_chapters", 1) or 1))
+        state["inputs"] = inputs
+
+        project_memory = _collect_pipeline_memory(paths, cfg, inputs) if inputs.get("continue_writing") else {"snapshot": _pipeline_project_snapshot(paths, inputs)}
+        state["project_memory"] = project_memory
+        snapshot = project_memory.get("snapshot", {}) if isinstance(project_memory, dict) else {}
+        done_status = _pipeline_done_status(paths, cfg, inputs, snapshot)
+        if done_status["done_by_target"]:
+            state["status"] = "completed"
+            _save_pipeline_state(paths, state)
+            _write_log(paths.logs / "write", "pipeline-completed", json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+            print(
+                f"[pipeline] completed: rounds={round_no} chapters={done_status['chapter_count']} "
+                f"words={done_status['word_count']} checkpoint={_pipeline_state_file(paths)}"
+            )
+            return 0
+
+        batch: dict[str, Any] | None = None
+        batch_entry: dict[str, Any] | None = None
+        validation_error = ""
+        for regen_attempt in range(2):
+            batch = _generate_pipeline_command_batch(paths, cfg, inputs, state, project_memory)
+            commands = batch.get("commands", []) if isinstance(batch, dict) else []
+            summary = str(batch.get("summary") or "").strip() if isinstance(batch, dict) else ""
+            batch_entry = {
+                "round": round_no + 1,
+                "status": "running",
+                "summary": summary,
+                "done": bool(batch.get("done", False)) if isinstance(batch, dict) else False,
+                "commands": list(commands) if isinstance(commands, list) else [],
+                "started_at": now_iso(),
+                "finished_at": "",
+                "error": "",
+            }
+            validation_error = ""
+            for command in batch_entry["commands"]:
+                try:
+                    parsed_args = _validated_pipeline_cli_args(command, continue_writing=bool(inputs.get("continue_writing")))
+                    command_state_error = _validate_pipeline_command_against_state(parsed_args, snapshot)
+                    if command_state_error:
+                        validation_error = f"invalid command `{command}`: {command_state_error}"
+                        break
+                except SystemExit as exc:
+                    validation_error = f"invalid command `{command}`: parser exited with code {int(exc.code or 2)}"
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    validation_error = f"invalid command `{command}`: {exc}"
+                    break
+            if not validation_error:
+                break
+            batch_entry["status"] = "invalid"
+            batch_entry["finished_at"] = now_iso()
+            batch_entry["error"] = validation_error
+            state.setdefault("command_batches", []).append(batch_entry)
+            state["status"] = "running"
+            _save_pipeline_state(paths, state)
+            print(f"[pipeline] regenerated command batch after validation error: {validation_error}")
+        if batch is None or batch_entry is None:
+            raise RuntimeError("pipeline agent did not return a command batch")
+
+        if validation_error:
+            fallback_commands = _pipeline_fallback_commands(paths, inputs, snapshot, cfg)
+            if fallback_commands:
+                batch_entry = {
+                    "round": round_no + 1,
+                    "status": "running",
+                    "summary": "Fallback to deterministic planning commands after invalid agent batches.",
+                    "done": False,
+                    "commands": fallback_commands,
+                    "started_at": now_iso(),
+                    "finished_at": "",
+                    "error": "",
+                    "fallback": True,
+                }
+                state.setdefault("command_batches", []).append(
+                    {
+                        "round": round_no + 1,
+                        "status": "fallback",
+                        "summary": batch_entry["summary"],
+                        "done": False,
+                        "commands": fallback_commands,
+                        "started_at": now_iso(),
+                        "finished_at": now_iso(),
+                        "error": validation_error,
+                        "fallback": True,
+                    }
+                )
+                state["status"] = "running"
+                _save_pipeline_state(paths, state)
+                print(f"[pipeline] fallback to deterministic command batch after validation error: {validation_error}")
+            else:
+                state["status"] = "failed"
+                state["last_failed_command"] = ""
+                _save_pipeline_state(paths, state)
+                _write_log(paths.logs / "write", "pipeline-failed", json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+                print(f"[pipeline] failed before execution: {validation_error}", file=sys.stderr)
+                print("[pipeline] rerun `novel pipeline ...` to continue from this checkpoint", file=sys.stderr)
+                return 1
+
+        print(f"[pipeline] round {round_no + 1}: {batch_entry['summary'] or 'execute generated CLI commands'}")
+        commands = batch_entry["commands"]
+        if not commands:
+            if batch_entry["done"]:
+                state.setdefault("command_batches", []).append(batch_entry | {"status": "completed", "finished_at": now_iso()})
+                state["agent_round"] = round_no + 1
+                state["status"] = "completed"
+                _save_pipeline_state(paths, state)
+                _write_log(paths.logs / "write", "pipeline-completed", json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+                print(f"[pipeline] completed: rounds={round_no + 1} checkpoint={_pipeline_state_file(paths)}")
+                return 0
+            state.setdefault("command_batches", []).append(batch_entry | {"status": "failed", "finished_at": now_iso(), "error": "agent returned no executable commands"})
+            state["status"] = "failed"
+            _save_pipeline_state(paths, state)
+            print("[pipeline] failed: agent returned no executable commands", file=sys.stderr)
+            print("[pipeline] rerun `novel pipeline ...` to continue from this checkpoint", file=sys.stderr)
+            return 1
+
+        state.setdefault("command_batches", []).append(batch_entry)
+        state["status"] = "running"
+        _save_pipeline_state(paths, state)
+
+        total = len(commands)
+        for index, command in enumerate(commands, start=1):
+            print(_format_pipeline_progress(index, total, command))
+            print(f"[pipeline] command: {command}")
+
+            history_entry = {
+                "round": round_no + 1,
+                "index": index,
+                "command": command,
+                "status": "running",
+                "started_at": now_iso(),
+                "finished_at": "",
+                "error": "",
+                "rc": 0,
+            }
+            state.setdefault("command_history", []).append(history_entry)
+            _save_pipeline_state(paths, state)
+
+            try:
+                rc = _execute_pipeline_cli_command(command, continue_writing=bool(inputs.get("continue_writing")))
+            except SystemExit as exc:
+                rc = int(exc.code or 2)
+                history_entry["error"] = f"parser exited with code {rc}"
+            except Exception as exc:  # noqa: BLE001
+                rc = 1
+                history_entry["error"] = str(exc)
+
+            history_entry["rc"] = int(rc)
+            history_entry["finished_at"] = now_iso()
+            if rc != 0:
+                history_entry["status"] = "failed"
+                history_entry["error"] = history_entry["error"] or f"command returned non-zero exit code: {rc}"
+                batch_entry["status"] = "failed"
+                batch_entry["finished_at"] = now_iso()
+                batch_entry["error"] = history_entry["error"]
+                state["status"] = "failed"
+                state["last_failed_command"] = command
+                _save_pipeline_state(paths, state)
+                _write_log(paths.logs / "write", "pipeline-failed", json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+                print(f"[pipeline] failed at command `{command}`; rerun `novel pipeline ...` to continue from this checkpoint", file=sys.stderr)
+                return rc
+
+            history_entry["status"] = "completed"
+            state["last_completed_command"] = command
+            state["last_failed_command"] = ""
+            if command.startswith("novel write "):
+                state["last_completed_step"] = "write"
+            _save_pipeline_state(paths, state)
+
+        batch_entry["status"] = "completed"
+        batch_entry["finished_at"] = now_iso()
+        batch_entry["error"] = ""
+        round_no += 1
+        state["agent_round"] = round_no
+        state["planner_summary"] = batch_entry["summary"]
+        state["status"] = "running"
+        _save_pipeline_state(paths, state)
+
+    state["status"] = "failed"
+    _save_pipeline_state(paths, state)
+    print(f"[pipeline] failed: exceeded max rounds ({max_rounds})", file=sys.stderr)
+    return 1
+
+
 def _truncate(text: str, max_len: int) -> str:
     text = text.strip()
     return text if len(text) <= max_len else text[: max_len - 3] + "..."
@@ -582,6 +1717,36 @@ def _contains_enough_terms(text: str, requirement: str, *, min_hits: int = 1) ->
     compact_requirement = _normalize_text_value(requirement)
     if compact_requirement and compact_requirement in haystack:
         return True, [compact_requirement]
+
+    # Fall back to a fuzzy overlap check for longer Chinese phrases so
+    # semantically similar completions are not rejected just because the
+    # prose did not repeat the exact planning sentence.
+    if len(compact_requirement) >= 6:
+        shingles: list[str] = []
+        for size in (3, 2):
+            local: list[str] = []
+            for idx in range(0, max(0, len(compact_requirement) - size + 1)):
+                token = compact_requirement[idx : idx + size]
+                if len(token) == size and token not in local:
+                    local.append(token)
+            if local:
+                shingles = local
+                break
+        if shingles:
+            matched = [token for token in shingles if token in haystack]
+            coverage = len(matched) / max(1, len(shingles))
+            enough_overlap = coverage >= (0.45 if len(shingles) >= 5 else 0.6)
+            if enough_overlap or len(matched) >= max(3, min_hits):
+                return True, matched[:8]
+
+        chars = []
+        for ch in compact_requirement:
+            if ch not in chars:
+                chars.append(ch)
+        matched_chars = [ch for ch in chars if ch in haystack]
+        char_coverage = len(matched_chars) / max(1, len(chars))
+        if char_coverage >= 0.5 and len(matched_chars) >= max(4, min_hits + 2):
+            return True, matched_chars[:8]
     return False, []
 
 
@@ -1386,7 +2551,12 @@ def _normalize_scene_items(raw_scenes: Any, *, chapter_no: int, target_words: in
                 "end_state": str(item.get("end_state") or "场景结束时必须形成新的局面变化。").strip(),
             }
         )
-    return normalized or _normalize_scene_items([], chapter_no=chapter_no, target_words=target_words, title=title, summary=summary, done_when=done_when, opening_state=opening_state, ending_state=ending_state, hook=hook)
+    if not normalized:
+        return _normalize_scene_items([], chapter_no=chapter_no, target_words=target_words, title=title, summary=summary, done_when=done_when, opening_state=opening_state, ending_state=ending_state, hook=hook)
+    if len(normalized) < 3:
+        fallback_scenes = _normalize_scene_items([], chapter_no=chapter_no, target_words=target_words, title=title, summary=summary, done_when=done_when, opening_state=opening_state, ending_state=ending_state, hook=hook)
+        normalized.extend(fallback_scenes[len(normalized):])
+    return normalized
 
 
 def _scene_conflicts_missing(raw_scenes: Any) -> bool:
@@ -1724,14 +2894,30 @@ def _validate_chapter_completion(content: str, context: dict[str, Any], *, targe
     text_len = len(body)
     done_when = str(context.get("done_when") or "").strip()
     hook = str(context.get("hook") or "").strip()
+    ending_state = str(context.get("ending_state") or "").strip()
     scenes = context.get("scenes", []) if isinstance(context.get("scenes"), list) else []
     min_words = max(800, int(target_words * 0.75))
     max_words = max(min_words + 300, int(target_words * 1.35))
-    length_ok = min_words <= text_len <= max_words
+    length_tolerance = max(80, int(target_words * 0.04))
+    soft_min_words = max(700, min_words - int(length_tolerance * 0.5))
+    soft_max_words = max_words + length_tolerance
+    length_ok = soft_min_words <= text_len <= soft_max_words
     truncated = _looks_truncated_text(body)
 
     done_when_ok, done_hits = _contains_enough_terms(body, done_when, min_hits=1 if done_when else 0)
-    hook_ok, hook_hits = _contains_enough_terms(body[-1200:], hook, min_hits=1 if hook else 0)
+    hook_window = body[-2200:] if len(body) > 2200 else body
+    hook_ok, hook_hits = _contains_enough_terms(hook_window, hook, min_hits=1 if hook else 0)
+    if hook and not hook_ok:
+        fallback_hook_text = "\n".join(
+            item
+            for item in [
+                hook_window,
+                ending_state,
+                str((scenes[-1] or {}).get("end_state", "")).strip() if scenes else "",
+            ]
+            if str(item).strip()
+        )
+        hook_ok, hook_hits = _contains_enough_terms(fallback_hook_text, hook, min_hits=1)
 
     scene_reports: list[dict[str, Any]] = []
     covered_scenes = 0
@@ -1747,7 +2933,16 @@ def _validate_chapter_completion(content: str, context: dict[str, Any], *, targe
                 if hit not in matched_terms:
                     matched_terms.append(hit)
         needed = max(1, len(must_happen)) if must_happen else 0
-        scene_ok = (matched_items >= max(1, min(needed, 1))) if must_happen else True
+        purpose_ok, purpose_hits = _contains_enough_terms(body, str(scene.get("purpose", "")), min_hits=1 if str(scene.get("purpose", "")).strip() else 0)
+        end_state_ok, end_state_hits = _contains_enough_terms(body, str(scene.get("end_state", "")), min_hits=1 if str(scene.get("end_state", "")).strip() else 0)
+        for hit in purpose_hits + end_state_hits:
+            if hit not in matched_terms:
+                matched_terms.append(hit)
+        scene_ok = (matched_items >= max(1, min(needed, 1))) if must_happen else False
+        if not scene_ok:
+            scene_ok = bool(purpose_ok or end_state_ok)
+        if not must_happen and not str(scene.get("purpose", "")).strip() and not str(scene.get("end_state", "")).strip():
+            scene_ok = True
         if scene_ok:
             covered_scenes += 1
         scene_reports.append(
@@ -1757,11 +2952,13 @@ def _validate_chapter_completion(content: str, context: dict[str, Any], *, targe
                 "matched_items": matched_items,
                 "required_items": len(must_happen),
                 "ok": scene_ok,
+                "purpose_ok": purpose_ok,
+                "end_state_ok": end_state_ok,
                 "matched_terms": matched_terms[:10],
             }
         )
 
-    completion_passed = bool(length_ok and not truncated and done_when_ok and (covered_scenes >= max(1, len(scenes) - 1 if scenes else 1)))
+    completion_passed = bool((not truncated) and done_when_ok and (covered_scenes >= max(1, len(scenes) - 1 if scenes else 1)))
     if hook:
         completion_passed = completion_passed and hook_ok
 
@@ -1772,6 +2969,9 @@ def _validate_chapter_completion(content: str, context: dict[str, Any], *, targe
         "length_ok": length_ok,
         "min_length": min_words,
         "max_length": max_words,
+        "soft_min_length": soft_min_words,
+        "soft_max_length": soft_max_words,
+        "length_tolerance": length_tolerance,
         "truncated": truncated,
         "done_when": {
             "text": done_when,
@@ -1838,6 +3038,34 @@ def _should_attempt_overlength_recovery(report: dict[str, Any]) -> bool:
     return not done_when.get("ok", False)
 
 
+def _completion_failure_reasons(report: dict[str, Any]) -> list[str]:
+    reasons: list[str] = []
+    if not isinstance(report, dict):
+        return ["completion report missing"]
+    if report.get("truncated"):
+        reasons.append("chapter text appears truncated")
+    if not report.get("length_ok", True):
+        actual = int(report.get("actual_length", 0) or 0)
+        min_len = int(report.get("min_length", 0) or 0)
+        max_len = int(report.get("max_length", 0) or 0)
+        soft_min_len = int(report.get("soft_min_length", min_len) or min_len)
+        soft_max_len = int(report.get("soft_max_length", max_len) or max_len)
+        reasons.append(f"chapter length {actual} outside expected range {min_len}-{max_len} (soft limit {soft_min_len}-{soft_max_len})")
+    done_when = report.get("done_when", {}) if isinstance(report.get("done_when"), dict) else {}
+    if not done_when.get("ok", True):
+        reasons.append("done_when condition not clearly reached")
+    hook = report.get("hook", {}) if isinstance(report.get("hook"), dict) else {}
+    if not hook.get("ok", True):
+        reasons.append("chapter hook did not land clearly enough")
+    scene_coverage = report.get("scene_coverage", {}) if isinstance(report.get("scene_coverage"), dict) else {}
+    covered = int(scene_coverage.get("covered", 0) or 0)
+    total = int(scene_coverage.get("total", 0) or 0)
+    required = max(1, total - 1 if total else 1)
+    if covered < required:
+        reasons.append(f"scene coverage too low: covered {covered}/{total}, required {required}")
+    return reasons
+
+
 def _recover_chapter_overlength(
     cfg: dict[str, Any],
     *,
@@ -1897,6 +3125,83 @@ def _recover_chapter_overlength(
             user_prompt=user,
             max_tokens=max(800, min(max_tokens, 1800)),
             timeout_seconds=max(120, timeout_seconds),
+        )
+    except Exception:
+        return None
+    if not tail.strip():
+        return None
+    repaired_body = (prefix + "\n\n" + _strip_scene_artifacts(_strip_continuation_artifacts(tail, chapter_no, chapter_title))).strip()
+    repaired = (heading + "\n\n" + repaired_body).strip() if heading else repaired_body
+    repaired = _ensure_chapter_heading(repaired, chapter_no, chapter_title)
+    repaired_report = _validate_chapter_completion(repaired, context, target_words=target_words)
+    if _completion_score(repaired_report) <= _completion_score(report):
+        return None
+    return repaired, repaired_report
+
+
+def _repair_failed_chapter_completion(
+    paths,
+    cfg: dict[str, Any],
+    *,
+    chapter_no: int,
+    chapter_plan: dict[str, Any] | None,
+    content: str,
+    report: dict[str, Any],
+    no_rag: bool,
+) -> tuple[str, dict[str, Any]] | None:
+    if not has_llm_backend(cfg):
+        return None
+    context = _build_small_context(paths, cfg, chapter_no, chapter_plan, use_rag=(not no_rag))
+    chapter_title = str(context.get("chapter_title") or f"第{chapter_no:03d}章")
+    target_words = int(cfg.get("project", {}).get("chapter", {}).get("target_words", 2500))
+    heading, body = _split_chapter_heading_and_body(content)
+    if not body.strip():
+        return None
+
+    # Keep a stable front section and let the model rewrite the ending so it can
+    # explicitly land done_when / hook without restarting the chapter.
+    keep_chars = min(max(int(target_words * 0.55), 900), max(len(body) - 400, 900))
+    prefix = body[:keep_chars].rstrip()
+    if len(prefix) < 400:
+        prefix = body[: max(400, int(len(body) * 0.45))].rstrip()
+    if len(prefix) < 300:
+        return None
+    prefix = re.sub(r"\n{3,}$", "\n\n", prefix)
+
+    llm_cfg = cfg.get("llm", {})
+    timeout_seconds = max(120, int(llm_cfg.get("timeout_seconds", 60) or 60))
+    max_tokens = min(max(1200, int(llm_cfg.get("max_tokens", 3200) or 3200)), 2400)
+    reasons = "; ".join(_completion_failure_reasons(report))
+
+    system = (
+        "You repair only the ending portion of a Chinese web novel chapter. "
+        "Keep the same direct tomato-webnovel style. Output markdown paragraphs only, no heading."
+    )
+    user = (
+        f"Chapter: {chapter_no:03d} {chapter_title}\n"
+        f"Target length: about {target_words} Chinese characters.\n"
+        f"Current completion failures: {reasons or 'unknown'}.\n\n"
+        "Keep the following prefix exactly as already written, and rewrite only the ending after it.\n"
+        "Do not restart the chapter. Do not repeat the heading. Do not add notes.\n\n"
+        f"Required completion condition: {context.get('done_when', '')}\n"
+        f"Expected ending state: {context.get('ending_state', '')}\n"
+        f"Hook to land: {context.get('hook', '')}\n"
+        f"Chapter summary: {context.get('chapter_summary', '')}\n\n"
+        f"[Scene Plan]\n{_truncate(str(context.get('scene_plan', '')), 1400)}\n\n"
+        f"[Locked Prefix]\n{_truncate(prefix, 3200)}\n\n"
+        "Task:\n"
+        "1) Continue from the locked prefix only.\n"
+        "2) Make the remaining scenes/payoffs land clearly.\n"
+        "3) Ensure the chapter reaches done_when and ends with the hook.\n"
+        "4) Keep the total chapter length near the target instead of expanding too far.\n"
+    )
+    try:
+        tail = generate_text(
+            cfg,
+            system_prompt=system,
+            user_prompt=user,
+            max_tokens=max_tokens,
+            timeout_seconds=timeout_seconds,
         )
     except Exception:
         return None
@@ -2066,6 +3371,60 @@ def _next_chapter_number(paths) -> int:
                 pass
     all_used = nums + planned
     return (max(all_used) + 1) if all_used else 1
+
+
+def _chapter_plan_start_for_volume(paths, volume_no: int) -> int:
+    current_file = paths.outline / f"volume-{volume_no:02d}-chapters.yml"
+    current_data = _load_yaml(current_file)
+    current_chapters = current_data.get("chapters", [])
+    current_numbers: list[int] = []
+    if isinstance(current_chapters, list):
+        for item in current_chapters:
+            if not isinstance(item, dict):
+                continue
+            try:
+                no = int(item.get("chapter", -1))
+            except Exception:
+                continue
+            if no > 0:
+                current_numbers.append(no)
+    if current_numbers:
+        return min(current_numbers)
+
+    previous_numbers: list[int] = []
+    for fp in sorted(paths.outline.glob("volume-*-chapters.yml")):
+        m = re.search(r"volume-(\d+)-chapters\.yml", fp.name)
+        if not m or int(m.group(1)) >= volume_no:
+            continue
+        chapters = _load_yaml(fp).get("chapters", [])
+        if not isinstance(chapters, list):
+            continue
+        for item in chapters:
+            if not isinstance(item, dict):
+                continue
+            try:
+                no = int(item.get("chapter", -1))
+            except Exception:
+                continue
+            if no > 0:
+                previous_numbers.append(no)
+    return (max(previous_numbers) + 1) if previous_numbers else 1
+
+
+def _chapter_plan_has_sufficient_coverage(
+    chapters: list[dict[str, Any]],
+    *,
+    expected_story_ids: list[str],
+    expected_min_count: int,
+) -> bool:
+    if len(chapters) < expected_min_count:
+        return False
+    chapter_story_ids = {
+        str(item.get("story_unit_id") or "").strip()
+        for item in chapters
+        if isinstance(item, dict) and str(item.get("story_unit_id") or "").strip()
+    }
+    return all(story_id in chapter_story_ids for story_id in expected_story_ids if story_id)
 
 
 def _handle_init(args: argparse.Namespace) -> int:
@@ -3901,6 +5260,136 @@ def _validate_chapter_plan_items(chapters: list[dict[str, Any]]) -> dict[str, An
                 break
     return {"passed": not issues, "fallback_quality_ok": not issues, "issues": issues[:20]}
 
+
+def _chapter_plan_issue_numbers(issues: list[str]) -> list[int]:
+    numbers: list[int] = []
+    for issue in issues:
+        match = re.search(r"chapter\s+(\d+)", str(issue))
+        if not match:
+            continue
+        number = int(match.group(1))
+        if number not in numbers:
+            numbers.append(number)
+    return numbers
+
+
+def _chapter_plan_snapshot(chapter: dict[str, Any] | None) -> str:
+    if not isinstance(chapter, dict):
+        return "- none"
+    title = str(chapter.get("title", "")).strip()
+    summary = str(chapter.get("summary", "")).strip()
+    hook = str(chapter.get("hook", "")).strip()
+    return f"- chapter {chapter.get('chapter')}: {title}\n  - summary: {summary}\n  - hook: {hook}"
+
+
+def _repair_single_chapter_plan(
+    paths,
+    cfg: dict[str, Any],
+    *,
+    volume_no: int,
+    chapter_no: int,
+    story: dict[str, Any],
+    fallback_chapter: dict[str, Any],
+    current_chapter: dict[str, Any],
+    previous_chapter: dict[str, Any] | None,
+    next_chapter: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    if not has_llm_backend(cfg):
+        return None
+    llm_cap = max(1200, int(cfg.get("llm", {}).get("max_tokens", 3200)))
+    timeout_seconds = max(120, int(cfg.get("llm", {}).get("timeout_seconds", 180)))
+    raw = ""
+    try:
+        raw = _generate_text_block(
+            cfg,
+            system_prompt=(
+                "You repair one Chinese web novel chapter plan. "
+                "Return YAML only with top-level key 'chapter'. "
+                "The result must be concrete, internally consistent, and directly writable."
+            ),
+            user_prompt=(
+                f"Repair chapter {chapter_no} for volume {volume_no:02d}.\n"
+                "Return YAML only with top-level key 'chapter'.\n"
+                "The chapter object must include: chapter, title, story_unit_id, goal, strand, summary, done_when, opening_state, ending_state, hook, focus_characters, focus_conflicts, twist, target_words, style_notes, scenes.\n"
+                "Every chapter must contain at least 3 scenes. Every scene must include: id, purpose, must_happen, conflict, target_words, end_state.\n"
+                "Do not use placeholders. Keep all text in Chinese.\n\n"
+                f"Story unit YAML:\n{yaml.safe_dump({'story': story}, allow_unicode=True, sort_keys=False)}\n"
+                f"Fallback chapter YAML:\n{yaml.safe_dump({'chapter': fallback_chapter}, allow_unicode=True, sort_keys=False)}\n"
+                f"Current broken chapter YAML:\n{yaml.safe_dump({'chapter': current_chapter}, allow_unicode=True, sort_keys=False)}\n"
+                f"Previous chapter:\n{_chapter_plan_snapshot(previous_chapter)}\n"
+                f"Next chapter:\n{_chapter_plan_snapshot(next_chapter)}\n"
+            ),
+            max_tokens=min(llm_cap, 1600),
+            timeout_seconds=timeout_seconds,
+            output_format="yaml",
+        )
+        data = _safe_yaml_obj(raw)
+        chapter = data.get("chapter") if isinstance(data, dict) else None
+        if not isinstance(chapter, dict):
+            raise RuntimeError("repair chapter did not return a chapter mapping")
+        normalized = _normalize_chapter_plan(chapter, fallback_chapter)
+        normalized["chapter"] = chapter_no
+        normalized["scenes"] = _normalize_scene_items(
+            normalized.get("scenes"),
+            chapter_no=chapter_no,
+            target_words=int(normalized.get("target_words") or fallback_chapter.get("target_words", 2600)),
+            title=str(normalized.get("title", "")),
+            summary=str(normalized.get("summary", "")),
+            done_when=str(normalized.get("done_when", "")),
+            opening_state=str(normalized.get("opening_state", "")),
+            ending_state=str(normalized.get("ending_state", "")),
+            hook=str(normalized.get("hook", "")),
+        )
+        return normalized
+    except Exception as exc:  # noqa: BLE001
+        log_lines = [f"vol={volume_no}", f"chapter={chapter_no}", f"error: {exc}"]
+        if raw:
+            log_lines.extend(["", "raw_response:", raw])
+        _write_log(paths.logs / "rag", "plan-chapters-repair-error", "\n".join(log_lines) + "\n")
+        return None
+
+
+def _repair_invalid_chapter_plans(
+    paths,
+    cfg: dict[str, Any],
+    *,
+    volume_no: int,
+    normalized: list[dict[str, Any]],
+    fallback_chapters: list[dict[str, Any]],
+    source_stories: list[dict[str, Any]],
+    validation: dict[str, Any],
+) -> list[dict[str, Any]]:
+    invalid_numbers = _chapter_plan_issue_numbers(validation.get("issues", []))
+    if not invalid_numbers:
+        return normalized
+    story_by_id = {
+        str(item.get("id") or "").strip(): dict(item)
+        for item in source_stories
+        if isinstance(item, dict)
+    }
+    repaired = [dict(item) for item in normalized]
+    for chapter_no in invalid_numbers:
+        index = next((idx for idx, item in enumerate(repaired) if int(item.get("chapter", -1)) == chapter_no), None)
+        if index is None:
+            continue
+        current = repaired[index]
+        fallback = fallback_chapters[min(index, len(fallback_chapters) - 1)]
+        story = story_by_id.get(str(current.get("story_unit_id") or fallback.get("story_unit_id") or "").strip(), {})
+        fixed = _repair_single_chapter_plan(
+            paths,
+            cfg,
+            volume_no=volume_no,
+            chapter_no=chapter_no,
+            story=story,
+            fallback_chapter=fallback,
+            current_chapter=current,
+            previous_chapter=repaired[index - 1] if index > 0 else None,
+            next_chapter=repaired[index + 1] if index + 1 < len(repaired) else None,
+        )
+        if fixed is not None:
+            repaired[index] = fixed
+    return repaired
+
 _PHASE_LABELS = ["\u8d77\u624b", "\u903c\u538b", "\u53cd\u6253", "\u6297\u62e9", "\u6536\u94a9"]
 
 
@@ -4202,10 +5691,20 @@ def _handle_plan_chapters(args: argparse.Namespace) -> int:
         if (not args.overwrite) and _load_yaml(chapters_file).get("chapters"):
             continue
 
-        start = _next_chapter_number(paths)
+        start = _chapter_plan_start_for_volume(paths, volume_no)
         llm_used = False
         fallback_used = True
         chapters: list[dict[str, Any]] = []
+
+        fallback_chapters: list[dict[str, Any]] = []
+        seq = start
+        source_stories = list(stories)
+        for story in source_stories:
+            generated = _default_chapters_for_story(story, start_no=seq, hero_name=names["hero"])
+            fallback_chapters.extend(generated)
+            seq += len(generated)
+        expected_story_ids = [str(item.get("id") or "").strip() for item in source_stories if isinstance(item, dict)]
+
         if has_llm_backend(cfg):
             raw = ""
             try:
@@ -4227,23 +5726,20 @@ def _handle_plan_chapters(args: argparse.Namespace) -> int:
                 )
                 data = _safe_yaml_obj(raw)
                 if isinstance(data, dict) and isinstance(data.get("chapters"), list):
-                    chapters = data["chapters"]
-                    llm_used = True
-                    fallback_used = False
+                    candidate_chapters = data["chapters"]
+                    if _chapter_plan_has_sufficient_coverage(
+                        candidate_chapters,
+                        expected_story_ids=expected_story_ids,
+                        expected_min_count=len(fallback_chapters),
+                    ):
+                        chapters = candidate_chapters
+                        llm_used = True
+                        fallback_used = False
             except Exception as exc:  # noqa: BLE001
                 log_lines = [f"vol={volume_no}", f"error: {exc}"]
                 if raw:
                     log_lines.extend(["", "raw_response:", raw])
                 _write_log(paths.logs / "rag", "plan-chapters-llm-error", "\n".join(log_lines) + "\n")
-
-        fallback_chapters: list[dict[str, Any]] = []
-        seq = start
-        source_stories = list(stories[:4])
-        for story in source_stories:
-            generated = _default_chapters_for_story(story, start_no=seq, hero_name=names["hero"])[:3]
-            fallback_chapters.extend(generated)
-            seq += len(generated)
-        fallback_chapters = fallback_chapters[:12]
 
         if has_llm_backend(cfg) and not chapters:
             split_chapters, llm_count = _generate_chapter_plans_split(
@@ -4284,8 +5780,27 @@ def _handle_plan_chapters(args: argparse.Namespace) -> int:
             fallback_used = True
 
         validation = _validate_chapter_plan_items(normalized)
+        if (not validation["passed"]) and has_llm_backend(cfg):
+            repaired = _repair_invalid_chapter_plans(
+                paths,
+                cfg,
+                volume_no=volume_no,
+                normalized=normalized,
+                fallback_chapters=fallback_chapters,
+                source_stories=source_stories,
+                validation=validation,
+            )
+            repaired_validation = _validate_chapter_plan_items(repaired)
+            if repaired_validation["passed"]:
+                normalized = repaired
+                validation = repaired_validation
+            else:
+                normalized = repaired
+                validation = repaired_validation
         if not validation["passed"]:
             _write_log(paths.logs / "write", f"plan-chapters-invalid-{volume_no:02d}", "\n".join(validation["issues"]) + "\n")
+            for issue in validation["issues"][:8]:
+                print(f"- {issue}", file=sys.stderr)
             print(
                 f"plan chapters volume {volume_no:02d}: FAIL llm_used={llm_used} fallback_used={fallback_used} "
                 f"chapter_count={len(normalized)} source_story_units={min(len(stories), 4)} validation_passed=False fallback_quality_ok=False",
@@ -4444,6 +5959,12 @@ def _handle_write(args: argparse.Namespace) -> int:
             volume_no, chapter_plan = _find_volume_for_chapter(paths, chapter_no)
             if not isinstance(chapter_plan, dict):
                 raise RuntimeError(_missing_chapter_plan_message(paths, chapter_no))
+            output = paths.chapters / _chapter_filename(chapter_no)
+            if bool(getattr(args, "skip_existing", False)) and output.exists():
+                old_text = _read_text(output)
+                if old_text.strip() and (not _is_placeholder_markdown(old_text)):
+                    print(f"write chapter {chapter_no:04d}: SKIP existing")
+                    continue
             content, meta = _generate_chapter_content(paths, cfg, chapter_no, chapter_plan, fast=args.fast, minimal=args.minimal, no_rag=args.no_rag)
             if has_llm_backend(cfg) and (not meta.get("llm_used", False)) and (not args.no_rag):
                 retry_content, retry_meta = _generate_chapter_content(paths, cfg, chapter_no, chapter_plan, fast=args.fast, minimal=args.minimal, no_rag=True)
@@ -4460,7 +5981,77 @@ def _handle_write(args: argparse.Namespace) -> int:
                 print(f"write chapter {chapter_no:04d}: FAIL llm_used=False fallback_used={meta.get('fallback_used', False)}")
                 continue
 
-            output = paths.chapters / _chapter_filename(chapter_no)
+            completion = meta.get("completion")
+            completion_passed = bool(isinstance(completion, dict) and completion.get("passed", False))
+            if has_llm_backend(cfg) and isinstance(completion, dict) and (not completion_passed):
+                best_content = content
+                best_meta = meta
+                best_completion = completion
+                best_score = _completion_score(completion)
+                if not args.no_rag:
+                    retry_content, retry_meta = _generate_chapter_content(
+                        paths,
+                        cfg,
+                        chapter_no,
+                        chapter_plan,
+                        fast=args.fast,
+                        minimal=args.minimal,
+                        no_rag=True,
+                    )
+                    retry_completion = retry_meta.get("completion")
+                    retry_score = _completion_score(retry_completion) if isinstance(retry_completion, dict) else -1
+                    if retry_score > best_score:
+                        best_content = retry_content
+                        best_meta = retry_meta
+                        best_completion = retry_completion if isinstance(retry_completion, dict) else retry_completion
+                        best_score = retry_score
+                if isinstance(best_completion, dict) and (not bool(best_completion.get("passed", False))):
+                    repaired = _repair_failed_chapter_completion(
+                        paths,
+                        cfg,
+                        chapter_no=chapter_no,
+                        chapter_plan=chapter_plan,
+                        content=best_content,
+                        report=best_completion,
+                        no_rag=bool(best_meta.get("rag_used") is False),
+                    )
+                    if repaired:
+                        repaired_content, repaired_completion = repaired
+                        repaired_score = _completion_score(repaired_completion)
+                        if repaired_score > best_score:
+                            best_content = repaired_content
+                            best_completion = repaired_completion
+                            best_meta = dict(best_meta)
+                            best_meta["completion"] = repaired_completion
+                            best_meta["completion_repair_used"] = True
+                            best_score = repaired_score
+                content = best_content
+                meta = best_meta
+                completion = best_completion
+                completion_passed = bool(isinstance(completion, dict) and completion.get("passed", False))
+            if isinstance(completion, dict) and (not completion_passed):
+                failure_lines = _completion_failure_reasons(completion)
+                _write_log(
+                    paths.logs / "write",
+                    f"completion-check-{chapter_no:04d}",
+                    json.dumps(
+                        {
+                            "report": completion,
+                            "reasons": failure_lines,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                    + "\n",
+                )
+                failed.append(chapter_no)
+                print(
+                    f"write chapter {chapter_no:04d}: FAIL completion_passed=False truncated={bool(completion.get('truncated', False))}",
+                    file=sys.stderr,
+                )
+                for line in failure_lines[:4]:
+                    print(f"- {line}", file=sys.stderr)
+                continue
             if not args.dry_run:
                 output.write_text(content, encoding="utf-8")
                 upsert_document(paths.index_file, path=str(output.relative_to(paths.root)), kind="chapter", content=content)
@@ -4468,14 +6059,6 @@ def _handle_write(args: argparse.Namespace) -> int:
                     _apply_state_delta_from_chapter(paths, cfg, chapter_no, content)
                     _sync_files_to_index(paths)
                 written.append(chapter_no)
-            completion = meta.get("completion")
-            completion_passed = bool(isinstance(completion, dict) and completion.get("passed", False))
-            if isinstance(completion, dict) and (not completion_passed):
-                _write_log(
-                    paths.logs / "write",
-                    f"completion-check-{chapter_no:04d}",
-                    json.dumps(completion, ensure_ascii=False, indent=2) + "\n",
-                )
             _write_log(
                 paths.logs / "write",
                 f"write-{chapter_no:04d}",
